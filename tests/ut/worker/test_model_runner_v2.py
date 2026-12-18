@@ -62,6 +62,7 @@ def _make_runner(*args, **kwargs):
         kvpp_config=SimpleNamespace(size=1),
     )
     runner.vllm_config = SimpleNamespace(
+        speculative_config=None,
         kv_transfer_config=None,
         parallel_config=SimpleNamespace(prefill_context_parallel_size=1, decode_context_parallel_size=1),
     )
@@ -141,7 +142,10 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
     module = "vllm_ascend.worker.v2.model_runner."
     monkeypatch.setattr(module + "has_kv_transfer_group", lambda: False)
     monkeypatch.setattr(module + "requires_collective_draft_step", lambda _: True)
-    monkeypatch.setattr(module + "should_skip_allreduce_across_dp_group", lambda _config, **kwargs: base_can_skip)
+    monkeypatch.setattr(
+        module + "should_skip_allreduce_across_dp_group",
+        lambda _config, *, fused_only, **kwargs: fused_only and base_can_skip,
+    )
     monkeypatch.setattr(module + "lmhead_tp_enable", lambda: lmhead_tp)
     monkeypatch.setattr(module + "requires_lmhead_dp_sync", lambda _config: lmhead_tp and dcp_size == 1)
     monkeypatch.setattr(module + "skip_dp_coordination", lambda: scope("dp_skip"))

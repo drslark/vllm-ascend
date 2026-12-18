@@ -1635,16 +1635,13 @@ def is_decoder_append_prefill_scheduler(scheduler_cls: str | type | None) -> boo
 
 def requires_collective_draft_step(vllm_config: VllmConfig) -> bool:
     """Whether skipping draft execution on one DP rank can deadlock peers."""
-    spec = getattr(vllm_config, "speculative_config", None)
-    parallel = getattr(vllm_config, "parallel_config", None)
-    if (
-        spec is None
-        or spec.draft_model_config is None
-        or parallel is None
-        or getattr(parallel, "data_parallel_size", 1) <= 1
-    ):
+    spec = vllm_config.speculative_config
+    if spec is None or spec.draft_model_config is None:
         return False
-    if getattr(parallel, "enable_expert_parallel", False) and is_drafter_moe_model(vllm_config):
+    parallel = vllm_config.parallel_config
+    if parallel.data_parallel_size <= 1:
+        return False
+    if parallel.enable_expert_parallel and is_drafter_moe_model(vllm_config):
         return True
     return spec.method == "dfly" and embedding_tp_enable()
 

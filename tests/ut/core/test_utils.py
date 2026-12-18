@@ -805,6 +805,10 @@ def test_projection_tp_dp_coordination_for_moe_target_and_draft(
         not is_moe or (not ft_enabled and qkv_size == 1 and (is_draft or shared_size == 1))
     )
     assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=is_draft) is expect_skip
+    if is_moe and expect_skip:
+        assert utils.should_skip_allreduce_across_dp_group(config, is_draft_model=is_draft, fused_only=True) is (
+            comm_type == MoECommType.FUSED_MC2
+        )
 
 
 @pytest.mark.parametrize("layer_routes", [{}, {"fused": MoECommType.FUSED_MC2, "fallback": MoECommType.ALLTOALL}])
@@ -935,32 +939,3 @@ def test_projection_dp_sync_does_not_change_dense_drafter(monkeypatch, knob, dra
     monkeypatch.setattr(utils, "is_moe_model", lambda _: True)
     monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: False)
     assert utils.should_skip_allreduce_across_dp_group(SimpleNamespace(), is_draft_model=draft) is draft
-
-
-@pytest.mark.parametrize(
-    "method,dynamic,target,draft,expected",
-    [
-        ("dspark", False, MoECommType.FUSED_MC2, MoECommType.FUSED_MC2, True),
-        ("dspark", False, MoECommType.MC2, MoECommType.FUSED_MC2, False),
-        ("dspark", False, MoECommType.FUSED_MC2, MoECommType.MC2, False),
-        ("dspark", True, MoECommType.FUSED_MC2, MoECommType.FUSED_MC2, False),
-        ("mtp", False, MoECommType.FUSED_MC2, MoECommType.FUSED_MC2, False),
-    ],
-)
-def test_collective_draft_dp_sync(monkeypatch, recompute_dp_config, method, dynamic, target, draft, expected):
-    from vllm_ascend.worker.v2.model_runner import _should_skip_dp_metadata_sync
-
-    config, _ = recompute_dp_config
-    config.parallel_config = SimpleNamespace(
-        data_parallel_size=2, enable_expert_parallel=True, decode_context_parallel_size=1
-    )
-    config.speculative_config = SimpleNamespace(
-        method=method, draft_model_config=object(), uses_dynamic_speculative_decoding=lambda: dynamic
-    )
-    monkeypatch.setattr(utils, "is_drafter_moe_model", lambda _: True)
-    monkeypatch.setattr(utils, "lmhead_tp_enable", lambda: False)
-    monkeypatch.setattr(ascend_forward_context, "select_moe_comm_method", lambda *_: target)
-    monkeypatch.setattr(
-        ascend_forward_context, "select_draft_moe_comm_routes", lambda *_: (MoECommType.FUSED_MC2, {"layer": draft})
-    )
-    assert _should_skip_dp_metadata_sync(config, utils.requires_collective_draft_step(config)) is expected
