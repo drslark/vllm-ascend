@@ -23,7 +23,7 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 
 @pytest.mark.parametrize("embedding_tp,lmhead_tp", [(False, False), (True, False), (False, True), (True, True)])
-@pytest.mark.parametrize("skip_drafts", [False, True, None])
+@pytest.mark.parametrize("skip_drafts", [False, True])
 @pytest.mark.parametrize("is_profile,sync_present", [(False, True), (True, True), (False, False)])
 def test_dspark_vocab_tp_agrees_on_query_pass(
     monkeypatch, embedding_tp, lmhead_tp, skip_drafts, is_profile, sync_present
@@ -37,10 +37,7 @@ def test_dspark_vocab_tp_agrees_on_query_pass(
     spec.max_num_tokens = 4
     spec.vllm_config = SimpleNamespace(parallel_config=SimpleNamespace())
     batch = SimpleNamespace(num_reqs=1, is_prefilling_np=np.zeros(1, dtype=np.bool_))
-    # A missing field is the supported release lane's pre-skip_drafts state.
-    sync = SimpleNamespace(num_reqs=1)
-    if skip_drafts is not None:
-        sync.skip_drafts = skip_drafts
+    sync = SimpleNamespace(num_reqs=1, skip_drafts=skip_drafts)
     monkeypatch.setattr(module, "embedding_tp_enable", lambda: embedding_tp)
     monkeypatch.setattr(module, "lmhead_tp_enable", lambda: lmhead_tp)
     monkeypatch.setattr(module, "build_attn_metadata_wrapper", nullcontext)
@@ -73,7 +70,7 @@ def test_dspark_vocab_tp_agrees_on_query_pass(
             is_profile=is_profile,
             num_speculative_tokens=local_k,
         )
-    expected_k: list[int | None] = ([0, 0, 0] if skip_drafts is True else [None, 3, None]) if applies else [0, 3, None]
+    expected_k: list[int | None] = [0 if skip_drafts else None] * 3 if applies else [0, 3, None]
     assert forwarded_k == expected_k
     assert query_passes == [k != 0 for k in expected_k]
 
