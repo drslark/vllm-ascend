@@ -77,6 +77,24 @@ def test_dspark_vocab_tp_agrees_on_query_pass(
     assert query_passes == [k != 0 for k in expected_k]
 
 
+@pytest.mark.parametrize("lmhead_tp", [False, True])
+def test_full_draft_ignores_local_skip_votes(monkeypatch, lmhead_tp):
+    spec = object.__new__(module.AscendDSparkSpeculator)
+    spec.pcp_manager = None
+    spec._force_full_draft = True
+    monkeypatch.setattr(module, "lmhead_tp_enable", lambda: lmhead_tp)
+    propose = Mock()
+    monkeypatch.setattr(DSparkSpeculator, "propose", propose)
+    for k, dummy in [(3, False), (0, False), (0, True), (None, True)]:
+        spec.propose(
+            *([None] * 11),
+            dp_sync_state=SimpleNamespace(skip_drafts=k == 0),
+            dummy_run=dummy,
+            num_speculative_tokens=k,
+        )
+        assert propose.call_args.kwargs["num_speculative_tokens"] is None
+
+
 @pytest.mark.parametrize("pcp_enabled", [False, True])
 @pytest.mark.parametrize("is_profile", [False, True])
 def test_dspark_global_requests_do_not_reuse_local_pcp_dp_capacity(monkeypatch, pcp_enabled, is_profile):

@@ -56,6 +56,7 @@ from vllm_ascend.worker.v2.spec_decode.pcp_utils import prepare_replicated_draft
 class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # Cache builder metadata for FIA parameter updates during UpdatableGraph replay.
     draft_graph_replay_metadata: dict[str, Any] | None = None
+    _force_full_draft = False
 
     _speculator_name = "DSpark"
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
@@ -360,7 +361,10 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             input_batch, last_hidden_states, aux_hidden_states = prepare_replicated_draft_profile_inputs(
                 input_batch, last_hidden_states, aux_hidden_states, self.input_buffers
             )
-        if sync_state is not None and not is_profile and (lmhead_tp_enable() or embedding_tp_enable()):
+        if self._force_full_draft:
+            # Only override the query pass. The runner still masks drafts using the local K.
+            num_speculative_tokens = None
+        elif sync_state is not None and not is_profile and (lmhead_tp_enable() or embedding_tp_enable()):
             # Fine-grained vocabulary collectives need the same query pass on
             # active and idle DP peers. The runner discards local K=0 drafts.
             if getattr(sync_state, "skip_drafts", False):
