@@ -29,6 +29,7 @@ def test_dspark_vocab_tp_agrees_on_query_pass(
     monkeypatch, embedding_tp, lmhead_tp, skip_drafts, is_profile, sync_present
 ):
     spec = object.__new__(module.AscendDSparkSpeculator)
+    spec.model_state = object.__new__(AscendModelState)
     spec.pcp_manager = None
     spec.use_dcp = False
     spec.draft_logits = None
@@ -100,6 +101,7 @@ def test_force_draft_ignores_local_skip_votes(monkeypatch, lmhead_tp):
 @pytest.mark.parametrize("is_profile", [False, True])
 def test_dspark_global_requests_do_not_reuse_local_pcp_dp_capacity(monkeypatch, pcp_enabled, is_profile):
     spec = object.__new__(module.AscendDSparkSpeculator)
+    spec.model_state = object.__new__(AscendModelState)
     spec.pcp_manager = object.__new__(pcp_module.AscendPCPManager) if pcp_enabled else None
     spec.draft_logits = None
     spec.enable_adaptive_verification = False
@@ -156,6 +158,7 @@ def test_dspark_global_requests_do_not_reuse_local_pcp_dp_capacity(monkeypatch, 
 @pytest.mark.parametrize("logits_kind", ["none", "cache"])
 def test_dspark_syncs_finished_proposals_once_across_runner_versions(monkeypatch, pcp_enabled, dummy_run, logits_kind):
     spec = object.__new__(module.AscendDSparkSpeculator)
+    spec.model_state = object.__new__(AscendModelState)
     spec.pcp_manager = object.__new__(pcp_module.AscendPCPManager) if pcp_enabled else None
     spec.enable_adaptive_verification = False
     spec.use_dcp = False
