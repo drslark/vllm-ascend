@@ -861,6 +861,8 @@ class NPUModelRunner(GPUModelRunner):
         collective_draft = requires_collective_draft_step(self.vllm_config)
         skip_dp_metadata_sync = _should_skip_dp_metadata_sync(self.vllm_config, collective_draft)
         self.model_state.force_draft = collective_draft and skip_dp_metadata_sync and not is_profile
+        if dummy_run and self.model_state.force_draft:
+            scheduler_output.skip_drafts = False
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True

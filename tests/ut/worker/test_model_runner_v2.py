@@ -127,7 +127,7 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
     runner.vllm_config.speculative_config = SimpleNamespace(
         method="dspark", uses_dynamic_speculative_decoding=lambda: False
     )
-    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={})
+    scheduler_output = SimpleNamespace(total_num_scheduled_tokens=0, num_scheduled_tokens={}, skip_drafts=True)
     active = set()
     events: list[str | tuple[str, bool]] = []
 
@@ -162,6 +162,7 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
         expected_skip = base_can_skip and (not lmhead_tp or dcp_size > 1)
         assert active == ({"dp_skip"} if expected_skip else set())
         assert runner.model_state.force_draft is (expected_skip and not profile)
+        assert scheduler_output.skip_drafts is (not (dummy and expected_skip and not profile))
         assert kwargs["dummy_run"] is dummy
         assert kwargs["is_profile"] is profile
         events.append("forward")
