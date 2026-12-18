@@ -78,10 +78,11 @@ def test_dspark_vocab_tp_agrees_on_query_pass(
 
 
 @pytest.mark.parametrize("lmhead_tp", [False, True])
-def test_full_draft_ignores_local_skip_votes(monkeypatch, lmhead_tp):
+def test_force_draft_ignores_local_skip_votes(monkeypatch, lmhead_tp):
     spec = object.__new__(module.AscendDSparkSpeculator)
     spec.pcp_manager = None
-    spec._force_full_draft = True
+    spec.model_state = object.__new__(AscendModelState)
+    spec.model_state.force_draft = True
     monkeypatch.setattr(module, "lmhead_tp_enable", lambda: lmhead_tp)
     propose = Mock()
     monkeypatch.setattr(DSparkSpeculator, "propose", propose)

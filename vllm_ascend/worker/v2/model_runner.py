@@ -860,8 +860,7 @@ class NPUModelRunner(GPUModelRunner):
         self.model_state.kvpp_is_dummy_run = dummy_run or is_profile
         collective_draft = requires_collective_draft_step(self.vllm_config)
         skip_dp_metadata_sync = _should_skip_dp_metadata_sync(self.vllm_config, collective_draft)
-        if self.speculator is not None:
-            self.speculator._force_full_draft = collective_draft and skip_dp_metadata_sync and not is_profile
+        self.model_state.force_draft = collective_draft and skip_dp_metadata_sync and not is_profile
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs = {"randomize_inputs": randomize_inputs}
         forward_failed = True

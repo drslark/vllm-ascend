@@ -123,7 +123,6 @@ _SKIP_SCOPES_FULL_TUPLES = [
 def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_tp, dcp_size, base_can_skip):
     runner = _make_runner(need_timing=False)
     runner.dcp_size = dcp_size
-    runner.speculator = SimpleNamespace()
     runner.vllm_config.speculative_config = SimpleNamespace(
         method="dspark", uses_dynamic_speculative_decoding=lambda: False
     )
@@ -158,7 +157,7 @@ def _run_metadata_and_dp_skip_scopes(monkeypatch, dummy, profile, fail, lmhead_t
     def forward(_self, _output, **kwargs):
         expected_skip = base_can_skip and (not lmhead_tp or dcp_size > 1)
         assert active == ({"dp_skip"} if expected_skip else set())
-        assert runner.speculator._force_full_draft is (expected_skip and not profile)
+        assert runner.model_state.force_draft is (expected_skip and not profile)
         assert kwargs["dummy_run"] is dummy
         assert kwargs["is_profile"] is profile
         events.append("forward")

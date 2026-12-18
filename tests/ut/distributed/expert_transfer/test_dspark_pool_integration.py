@@ -353,7 +353,6 @@ def test_existing_batch_hook_clears_stale_pool_before_a_failed_forward(load_hook
         },
     )
     runner = runner_class()
-    runner.speculator = None
     runner.model = torch.nn.Module()
     runner.model._expert_offload_manager = manager
     runner.model_state = SimpleNamespace(finish_execution=Mock())
