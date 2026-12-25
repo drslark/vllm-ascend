@@ -28,11 +28,12 @@ def _apply_parents(src, dst, mapping, qsl, cu, positions, slots: tl.constexpr, b
 
 
 class AscendSpecTreeInputs:
-    def __init__(self, parents_by_req):
+    def __init__(self, parents_by_req, input_buffers):
         self.parents_by_req = parents_by_req
         rows, slots = parents_by_req.shape
         self.chain = torch.arange(-1, slots - 1, dtype=torch.int32, device=parents_by_req.device).repeat(rows, 1)
         self.parents = self.chain.clone()
+        input_buffers.spec_tree_chain = self.chain
 
     def apply(self, input_batch, dummy_run):
         """Called only after linear positions have been consumed by slot mapping."""
@@ -51,7 +52,10 @@ class AscendSpecTreeInputs:
             slots,
             triton.next_power_of_2(slots),
         )
-        input_batch.spec_tree_parents = self.parents[:n]
+        padded = input_batch.num_reqs_after_padding
+        if padded > n:
+            self.parents[n:padded].copy_(self.chain[n:padded])
+        input_batch.spec_tree_parents = self.parents[:padded]
 
 
 @triton.jit

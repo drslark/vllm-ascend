@@ -63,6 +63,7 @@ class AscendInputBuffers(InputBuffers):
         )
         # Input preparation must use the layout selected at allocation time.
         self.use_upstream_inputs = use_upstream_inputs
+        self.spec_tree_chain: torch.Tensor | None = None
         if not use_upstream_inputs:
             del self.query_start_loc
 
@@ -155,10 +156,12 @@ class AscendInputBatch(InputBatch):
             input_buffers.seq_lens_np[input_batch.num_reqs_after_padding :] = 0
             seq_lens_np = input_buffers.seq_lens_np[: input_batch.num_reqs_after_padding]
         update_cos_sin(input_batch.positions)
+        chain = getattr(input_buffers, "spec_tree_chain", None)
         base_fields = {field.name: getattr(input_batch, field.name) for field in fields(InputBatch)}
         return cls(
             **base_fields,
             seq_lens_np=seq_lens_np,
             attn_state=AscendAttentionState.PrefillNoCache if is_prefill else AscendAttentionState.DecodeOnly,
             is_dummy=True,
+            spec_tree_parents=chain[: input_batch.num_reqs_after_padding] if chain is not None else None,
         )

@@ -49,6 +49,18 @@ def test_invalid_tree_budget():
             get_tree_spec_config(config)
 
 
+def test_dummy_and_zero_draft_share_chain():
+    from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs
+
+    buffers = SimpleNamespace()
+    inputs = AscendSpecTreeInputs(torch.tensor([[-1, 0, 0], [-1, 0, 0]]), buffers)
+    batch = SimpleNamespace(num_reqs=1, num_reqs_after_padding=2, num_draft_tokens=0)
+    for dummy in (True, False):
+        inputs.apply(batch, dummy)
+        assert batch.spec_tree_parents.data_ptr() == buffers.spec_tree_chain.data_ptr()
+        assert batch.spec_tree_parents.tolist() == [[-1, 0, 1], [-1, 0, 1]]
+
+
 def test_packed_rows_keep_zero_draft_decodes():
     counts = np.array([-1, 2, -1, 0, 1])
     assert packed_rows(counts).tolist() == [[-1, 0], [0, 0], [-1, 3], [1, 3], [2, 4]]
@@ -159,7 +171,7 @@ def test_verify_mixed_tree_on_npu():
     )
     tree = AscendTreeState(config, "npu", 5)
     tree.history[1] = device([0, 2, 4])
-    inputs = AscendSpecTreeInputs(device([[-1, 0, 0, 1, 2], [-1, 0, 1, 2, 3], [-1, 0, 1, 2, 3]]))
+    inputs = AscendSpecTreeInputs(device([[-1, 0, 0, 1, 2], [-1, 0, 1, 2, 3], [-1, 0, 1, 2, 3]]), SimpleNamespace())
     batch = SimpleNamespace(
         num_reqs=3,
         num_reqs_after_padding=3,
