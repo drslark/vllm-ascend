@@ -59,6 +59,7 @@ class AscendInputBuffers(InputBuffers):
         )
         # Input preparation must use the layout selected at allocation time.
         self.use_upstream_inputs = use_upstream_inputs
+        # TODO(vllm-project/vllm#71940): Delete once InputBuffers provides the dummy chain.
         self.spec_tree_chain: torch.Tensor | None = None
         if not use_upstream_inputs:
             del self.query_start_loc
@@ -99,6 +100,7 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+    # TODO(vllm-project/vllm#71940): Inherit both tree fields when the pinned InputBatch has them.
     spec_tree_parents: torch.Tensor | None = None
     spec_tree_path: torch.Tensor | None = None
 
@@ -164,6 +166,9 @@ class AscendInputBatch(InputBatch):
             input_batch.is_prefilling_np = np.ones(input_batch.num_reqs, dtype=np.bool_)
             input_batch.has_prefill = True
             input_batch.decode_graph_eligible = False
+        # Capture bypasses the runner's prepare_attn hook.
+        # TODO(vllm-project/vllm#71940): Delete this lookup and the explicit spec_tree_parents
+        # argument once InputBatch.make_dummy supplies parents through base_fields.
         chain = getattr(input_buffers, "spec_tree_chain", None)
         base_fields = {field.name: getattr(input_batch, field.name) for field in fields(InputBatch)}
         return cls(

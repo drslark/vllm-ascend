@@ -27,6 +27,8 @@ def _apply_parents(src, dst, mapping, qsl, cu, positions, slots: tl.constexpr, b
     tl.store(pos, tl.load(pos, valid, other=0) + depth - node, valid)
 
 
+# TODO(vllm-project/vllm#71940): Delete this adapter and _apply_parents once upstream
+# SpecTreeInputs.apply supports the pinned Triton Ascend runtime.
 class AscendSpecTreeInputs:
     def __init__(self, parents_by_req, input_buffers):
         self.parents_by_req = parents_by_req
