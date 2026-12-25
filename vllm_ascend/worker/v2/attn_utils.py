@@ -67,6 +67,7 @@ from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
+from vllm_ascend.attention.tree_attention.common_tree import tree_spec_enabled
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     requires_contiguous_pa_kv_cache,
@@ -179,7 +180,11 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         # Apply the upstream ownership tag before Ascend rebuilds MLA specs.
         configs[layer_name] = replace(config, is_draft=config.is_draft or attn_module.is_draft_layer)
 
-        if isinstance(spec, AttentionSpec):
+        if isinstance(spec, MambaSpec):
+            from vllm_ascend.worker.v2.spec_decode.tree_utils.cache import maybe_widen_mamba_spec
+
+            spec = maybe_widen_mamba_spec(spec, configs, layer_name, vllm_config)
+        elif isinstance(spec, AttentionSpec):
             # Match upstream customization, including kernel-block stride alignment.
             config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
             configs[layer_name] = config
@@ -269,6 +274,7 @@ def build_attn_metadata(
     pcp_context: "AscendPCPAttentionContext | None" = None,
     model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     for_cudagraph_capture: bool = False,
+    tree_mask: torch.Tensor | None = None,
     causal: bool | Mapping[int, bool] = True,
     full_graph_mode: bool = False,
     req_ids_tensor: torch.Tensor | None = None,
@@ -443,6 +449,7 @@ def build_attn_metadata(
             dcp_local_seq_lens=dcp_local_seq_lens,
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             pcp_context=pcp_context,
+            tree_mask=tree_mask,
             pcp_cache_group_idx=i if pcp_context is not None else None,
             **common_attn_metadata_extra_kwargs,
         )
@@ -1173,6 +1180,7 @@ def _allocate_kv_cache(
                     (backend is None or not backend.is_sparse())
                     and not use_dcp
                     and not requires_contiguous_pa_kv_cache(layer, vllm_config, layer_spec)
+                    and not tree_spec_enabled(vllm_config)
                 ):
                     kv_cache_raw_tensors[layer_name] = _allocate_int8_cache_tensor(layer_size, alignment, device)
                     continue

@@ -102,6 +102,8 @@ class AscendInputBatch(InputBatch):
     # attn_state is used to build attention metadata.
     attn_state: AscendAttentionState | None = None
     is_dummy: bool = False
+    spec_tree_parents: torch.Tensor | None = None
+    spec_tree_path: torch.Tensor | None = None
 
     @classmethod
     def make_dummy(

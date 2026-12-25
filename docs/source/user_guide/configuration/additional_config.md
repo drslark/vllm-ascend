@@ -579,3 +579,23 @@ convolution allocates its output separately.
 Small prefix match units can increase checkpoint traffic.
 
 Validate correctness, quality and performance on the deployment hardware before deploying in production.
+
+## Experimental MegaTree decoding
+
+For a BF16 Qwen3.5 hybrid target and a DFlash2 draft on Model Runner V2,
+add the following options to the target server command. Replace the draft path
+with the DFlash2 checkpoint that includes the transition codebooks.
+
+~~~bash
+--speculative-config '{"method":"dflash","model":"/path/to/dflash2","num_speculative_tokens":15}' \
+--additional-config '{"tree_spec_config":{"budget":32}}' \
+--no-enable-prefix-caching
+~~~
+
+The target verifies one root and up to 32 candidate nodes in this example.
+The draft depth stays at 15. The node budget accepts integers from 1 to 128.
+Increasing it reserves more target KV and recurrent state pages.
+
+Use FA3 with custom mask support and a single pipeline stage without context
+parallelism. Use greedy decoding or temperature sampling with top_p=1, min_p=0
+and top_k disabled. Logit processors and output logprobs are unsupported.

@@ -1956,6 +1956,27 @@ class AscendGDNHostMetadataBackend(AscendGDNAttentionBackend):
         return AscendGDNHostMetadataBuilder
 
 
+class AscendTreeGDNMetadataBuilder(AscendGDNAttentionMetadataBuilder):
+    """Size the standard GDN buffers for the number of nodes, not the draft depth."""
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        from copy import copy
+
+        from vllm_ascend.attention.tree_attention.common_tree import TreeShape
+
+        shape = TreeShape.from_config(vllm_config)
+        config = copy(vllm_config)
+        config.speculative_config = copy(vllm_config.speculative_config)
+        config.speculative_config.num_speculative_tokens = shape.draft_node_budget
+        super().__init__(kv_cache_spec, layer_names, config, device)
+
+
+class AscendTreeGDNBackend(AscendGDNAttentionBackend):
+    @staticmethod
+    def get_builder_cls():
+        return AscendTreeGDNMetadataBuilder
+
+
 class AscendGDNFusedAttentionBackend(AscendGDNAttentionBackend):
     """Select host-only metadata when Qwen can use a fused prefill op."""
 

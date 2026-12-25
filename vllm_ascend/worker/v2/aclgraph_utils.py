@@ -128,6 +128,10 @@ class ModelAclGraphManager(AscendGraphManagerMixin, ModelCudaGraphManager):
                 if metadata is not None:
                     metadata.finish()
 
+    def _init_candidates(self) -> None:
+        super()._init_candidates()
+        remap_graph_capture_candidates(self)
+
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Override run_fullgraph to update full graph params in run_fullgraph."""
         num_tokens = desc.num_tokens
@@ -277,3 +281,38 @@ def model_capture_wrapper(speculator, is_draft_model_prefill):
         yield
     finally:
         speculator.model = speculator.model.get_original_model()
+
+
+def remap_graph_capture_candidates(graph_manager) -> None:
+    """Restrict FULL replay to uniform tree rows and keep token-keyed PIECEWISE graphs."""
+    from dataclasses import replace
+
+    from vllm_ascend.attention.tree_attention.common_tree import TreeShape
+
+    tree_shape = TreeShape.from_config(graph_manager.vllm_config)
+    if tree_shape is None or CUDAGraphMode.FULL not in graph_manager._capture_descs:
+        return
+
+    query_len = tree_shape.target_verification_width
+    remap = {}
+    for desc in graph_manager._capture_descs[CUDAGraphMode.FULL]:
+        if desc.uniform_token_count == query_len:
+            remap[desc] = desc
+        elif desc.uniform_token_count is None and desc.num_tokens % query_len == 0:
+            num_reqs = desc.num_tokens // query_len
+            if 0 < num_reqs <= graph_manager.max_num_reqs:
+                remap[desc] = replace(desc, num_reqs=num_reqs, uniform_token_count=query_len)
+    graph_manager._capture_descs[CUDAGraphMode.FULL] = list(remap.values())
+    # Prefill and mixed batches still use their original token buckets.
+    remap.update((desc, desc) for desc in graph_manager._capture_descs.get(CUDAGraphMode.PIECEWISE, ()))
+    for key, candidates in graph_manager._candidates.items():
+        graph_manager._candidates[key] = [remap[desc] for desc in candidates if desc in remap]
+    # Newer vLLM also dispatches uniform decode through a request-indexed
+    # table. Keep entire tables so request indices retain their meaning.
+    decode_descs = getattr(graph_manager, "_decode_descs", None)
+    if decode_descs is not None:
+        for key, candidates in tuple(decode_descs.items()):
+            if all(desc in remap for desc in candidates):
+                decode_descs[key] = [remap[desc] for desc in candidates]
+            else:
+                del decode_descs[key]
