@@ -292,8 +292,8 @@ class NPUModelRunner(GPUModelRunner):
                 self.speculator = init_speculator(draft_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
-            if (parents := getattr(self.speculator, "spec_tree_parents", None)) is not None:
-                self.spec_tree = AscendSpecTreeInputs(parents)
+            if hasattr(self.speculator, "spec_tree_parents"):
+                self.spec_tree = AscendSpecTreeInputs(self.speculator.spec_tree_parents)
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(
