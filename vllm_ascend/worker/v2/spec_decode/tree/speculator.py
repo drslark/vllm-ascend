@@ -136,6 +136,8 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             self.spec_tree_parents[input_batch.idx_mapping] = self._parents[: input_batch.num_reqs]
         return tokens
 
+    # TODO(vllm-project/vllm#71940): Switch to (input_batch, num_sampled) when removing
+    # the postprocess_sampled hook. Read the accepted path from input_batch.spec_tree_path.
     def commit_spec_tree(self, idx_mapping, query_start_loc, path, num_sampled):
         self.model_state.commit_tree_step(idx_mapping, query_start_loc, path, num_sampled)
 

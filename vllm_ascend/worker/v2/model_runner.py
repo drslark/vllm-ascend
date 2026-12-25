@@ -198,6 +198,8 @@ class NPUModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
+        # MegaTree can verify more nodes than DFlash2 predicts positions.
+        # Keep this split when adopting upstream tree hooks.
         draft_config = vllm_config
         if self.ascend_config.tree_spec_config is not None:
             vllm_config = self.ascend_config.tree_spec_config.target_config(draft_config)
@@ -283,6 +285,7 @@ class NPUModelRunner(GPUModelRunner):
         self.pd_dspark_aux_layer_ids: tuple[int, ...] = ()
         self._dspark_prefill_progress: dict[str, tuple[str, int]] = {}
 
+        # TODO(vllm-project/vllm#71940): Delete this field once GPUModelRunner owns spec_tree.
         self.spec_tree: AscendSpecTreeInputs | None = None
         self.speculator: Any
         if self.speculator is not None:
@@ -403,6 +406,9 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+        # TODO(vllm-project/vllm#71940): Delete this load_model hook when the pinned runner
+        # initializes SpecTreeInputs and selects a tree sampler compatible with Ascend.
+        # Upstream also defines spec_tree_parents on non-tree speculators with value None.
         if hasattr(self.speculator, "spec_tree_parents"):
             from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
 
@@ -1338,7 +1344,7 @@ class NPUModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
 
-        # Tree positions are finalized after the linear slot mapping.
+        # Defer the tree RoPE lookup until apply() replaces linear positions with depths.
         if self.spec_tree is None:
             update_cos_sin(input_batch.positions)
 
@@ -1358,7 +1364,9 @@ class NPUModelRunner(GPUModelRunner):
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
     def prepare_attn(self, input_batch):
-        # The pinned execute_model has no post-mapping tree hook yet.
+        # Siblings share a RoPE position but need distinct KV slots.
+        # TODO(vllm-project/vllm#71940): Delete this hook when execute_model calls
+        # spec_tree.apply() after slot mapping. Keep update_cos_sin after that call.
         result = super().prepare_attn(input_batch)
         if self.spec_tree is not None:
             self.spec_tree.apply(input_batch, dummy_run=False)
@@ -1647,6 +1655,9 @@ class NPUModelRunner(GPUModelRunner):
         draft_tokens=None,
     ):
         """Update device state and refresh exact CPU counts when required."""
+        # Commit after async output staging and before the request counters advance.
+        # TODO(vllm-project/vllm#71940): Delete this hook when sample_tokens calls
+        # commit_spec_tree(input_batch, num_sampled) directly to avoid committing twice.
         if self.spec_tree is not None:
             self.speculator.commit_spec_tree(idx_mapping, query_start_loc, self.rejection_sampler.path, num_sampled)
         if (
