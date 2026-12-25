@@ -26,7 +26,6 @@ class AscendTreeVerifyMixin:
         self.tree.history[req_index].copy_(self.tree.initial)
 
     def record_tree_step(self, batch, prefill, num_reqs, num_tokens, capture, slots, kv_config):
-        self.spec_tree.apply(batch, capture or batch.is_dummy)
         counts = np.diff(batch.query_start_loc_np[: num_reqs + 1]).astype(np.int32) - 1
         if capture or batch.is_dummy:
             counts[counts != self.tree.slots - 1] = -1

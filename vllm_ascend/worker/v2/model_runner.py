@@ -291,8 +291,6 @@ class NPUModelRunner(GPUModelRunner):
                 self.speculator = init_speculator(draft_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
-            if hasattr(self.speculator, "spec_tree_parents"):
-                self.spec_tree = AscendSpecTreeInputs(self.speculator.spec_tree_parents)
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(
@@ -409,9 +407,10 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
-        if self.spec_tree is not None:
+        if hasattr(self.speculator, "spec_tree_parents"):
             from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
 
+            self.spec_tree = AscendSpecTreeInputs(self.speculator.spec_tree_parents, self.input_buffers)
             self.model_state.spec_tree = self.spec_tree
             self.speculator.model_state = self.model_state
             self.rejection_sampler = TreeRejectionSampler(
@@ -1366,8 +1365,9 @@ class NPUModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
 
-        # For mla/sfa, update cos/sin. Here is for execute_model.
-        update_cos_sin(input_batch.positions)
+        # Tree positions are finalized after the linear slot mapping.
+        if self.spec_tree is None:
+            update_cos_sin(input_batch.positions)
 
         return input_batch
 
@@ -1383,6 +1383,14 @@ class NPUModelRunner(GPUModelRunner):
         if self.input_buffers.use_upstream_inputs:
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
+
+    def prepare_attn(self, input_batch):
+        # The pinned execute_model has no post-mapping tree hook yet.
+        result = super().prepare_attn(input_batch)
+        if self.spec_tree is not None:
+            self.spec_tree.apply(input_batch, dummy_run=False)
+            update_cos_sin(input_batch.positions)
+        return result
 
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
