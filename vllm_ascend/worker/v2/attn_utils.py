@@ -180,11 +180,7 @@ def _collect_cache_layouts(vllm_config: VllmConfig):
         # Apply the upstream ownership tag before Ascend rebuilds MLA specs.
         configs[layer_name] = replace(config, is_draft=config.is_draft or attn_module.is_draft_layer)
 
-        if isinstance(spec, MambaSpec):
-            from vllm_ascend.worker.v2.spec_decode.tree_utils.cache import maybe_widen_mamba_spec
-
-            spec = maybe_widen_mamba_spec(spec, configs, layer_name, vllm_config)
-        elif isinstance(spec, AttentionSpec):
+        if isinstance(spec, AttentionSpec):
             # Match upstream customization, including kernel-block stride alignment.
             config = customize_layer_config(attn_module.get_attn_backend(), configs[layer_name], layer_name)
             configs[layer_name] = config

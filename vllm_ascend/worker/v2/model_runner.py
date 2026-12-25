@@ -291,9 +291,6 @@ class NPUModelRunner(GPUModelRunner):
             self.speculator.update_stream = self.update_stream
             if (parents := getattr(self.speculator, "spec_tree_parents", None)) is not None:
                 self.spec_tree = AscendSpecTreeInputs(parents)
-                self.req_states.draft_tokens = self.req_states.draft_tokens.new_zeros(
-                    (self.max_num_reqs, parents.shape[1] - 1)
-                )
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
         # so reinitialize input_buffers here.
         self.input_buffers: AscendInputBuffers = AscendInputBuffers(
@@ -318,8 +315,6 @@ class NPUModelRunner(GPUModelRunner):
         verification_width = (
             self.num_speculative_steps if vllm_version_is("0.35.0") else vllm_config.num_spec_tokens_for_verification
         )
-        if self.spec_tree is not None:
-            verification_width = self.spec_tree.parents.shape[1] - 1
         self.decode_query_len = verification_width + state_cls.num_new_sampled_tokens_per_step
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
         # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally
@@ -410,7 +405,6 @@ class NPUModelRunner(GPUModelRunner):
         if self.spec_tree is not None:
             from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
 
-            self.decode_query_len = self.spec_tree.parents.shape[1]
             self.model_state.spec_tree = self.spec_tree
             self.speculator.model_state = self.model_state
             self.rejection_sampler = TreeRejectionSampler(

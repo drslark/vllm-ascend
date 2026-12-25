@@ -548,10 +548,6 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             self.conv_kernel_size,
             self.num_spec,
         )
-        if hasattr(self, "tree_state"):
-            from vllm_ascend.attention.gdn_attn_builder import AscendTreeGDNBackend
-
-            return AscendTreeGDNBackend
         if getattr(self, "use_gdn_recoverssm", False):
             return (
                 *shapes,
@@ -570,6 +566,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         return
 
     def get_attn_backend(self) -> type[AttentionBackend]:
+        if hasattr(self, "tree_state"):
+            from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
+
+            return AscendGDNAttentionBackend
         if getattr(self, "use_gdn_recoverssm", False):
             return AscendGDNRecoverSSMAttentionBackend
         if hasattr(getattr(self, "out_proj", None), "pcp_group"):

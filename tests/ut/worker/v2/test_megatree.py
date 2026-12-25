@@ -24,10 +24,10 @@ def test_history_tracks_nodes_not_accepted_length():
         is_prefilling_np=np.array([False, True, False]),
     )
     AscendMambaCommit.commit(tree, batch, torch.tensor([3, 1, 2]))
-    assert tree.history.tolist() == [[0, 1, 2], [2, 3, 7], [3, 5, 8]]
+    assert tree.history.tolist() == [[0, 1, 2], [1, 2, 6], [2, 4, 7]]
     batch.spec_tree_path = None
     AscendMambaCommit.commit(tree, batch, torch.ones(3, dtype=torch.int32))
-    assert tree.history.tolist() == [[0, 1, 2], [1, 2, 3], [1, 2, 3]]
+    assert tree.history.tolist() == [[0, 1, 2], [0, 1, 2], [0, 1, 2]]
 
 
 def test_draft_compaction_skips_siblings_and_preserves_long_prefill():
@@ -46,6 +46,23 @@ def test_draft_compaction_skips_siblings_and_preserves_long_prefill():
     assert batch.positions.tolist()[:37] == [*range(34), 10, 11, 12]
 
 
+def test_conv_history_fits_standard_dflash_state():
+    tree = SimpleNamespace(width=4, initial=torch.arange(3, dtype=torch.int32), history=torch.arange(3).int()[None])
+    batch = SimpleNamespace(num_reqs=1, idx_mapping=torch.tensor([0]), is_prefilling_np=np.array([False]))
+    # 3 initial taps plus 15 speculative columns. The root always survives.
+    cache = torch.arange(18)
+    expected = cache[:3].clone()
+    for step, path in enumerate(([0, 2, 15], [0], [0, 8], list(range(16)), [0])):
+        inputs = torch.arange(16) + 100 * (step + 1)
+        prefix = cache[tree.history[0].long()]
+        cache[:2] = prefix[1:]
+        cache[2:] = inputs
+        batch.spec_tree_path = torch.tensor([path]) if len(path) > 1 else None
+        AscendMambaCommit.commit(tree, batch, torch.tensor([len(path)]))
+        expected = torch.cat((expected, inputs[path]))[-3:]
+        assert torch.equal(cache[tree.history[0].long()], expected)
+
+
 def test_verify_mixed_tree_on_npu():
     import pytest
 
@@ -62,7 +79,7 @@ def test_verify_mixed_tree_on_npu():
         model_config=SimpleNamespace(max_model_len=128, hf_text_config=SimpleNamespace(linear_conv_kernel_dim=4)),
     )
     tree = AscendTreeState(config, "npu", 5)
-    tree.history[1] = device([1, 3, 5])
+    tree.history[1] = device([0, 2, 4])
     inputs = AscendSpecTreeInputs(device([[-1, 0, 0, 1, 2], [-1, 0, 1, 2, 3], [-1, 0, 1, 2, 3]]))
     batch = SimpleNamespace(
         num_reqs=3,

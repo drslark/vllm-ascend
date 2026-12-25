@@ -588,13 +588,13 @@ with the DFlash2 checkpoint that includes the transition codebooks.
 
 ~~~bash
 --speculative-config '{"method":"dflash","model":"/path/to/dflash2","num_speculative_tokens":15}' \
---additional-config '{"tree_spec_config":{"budget":32}}' \
+--additional-config '{"tree_spec_config":{}}' \
 --no-enable-prefix-caching
 ~~~
 
-The target verifies one root and up to 32 candidate nodes in this example.
-The draft depth stays at 15. The node budget accepts integers from 1 to 128.
-Increasing it reserves more target KV and recurrent state pages.
+The DFlash2 checkpoint requires 15 draft positions. MegaTree selects 15
+non-root nodes across those positions, and the target verifies up to 16
+tokens including the root. Branches can share a depth.
 
 Use FA3 with custom mask support and a single pipeline stage without context
 parallelism. Use greedy decoding or temperature sampling with top_p=1, min_p=0

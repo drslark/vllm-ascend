@@ -90,7 +90,7 @@ def _prepare_step_kernel(
             for h in tl.static_range(width - 1):
                 tl.store(prefix + group * (width - 1) + h, tl.load(prior + h))
         parent = tl.load(source + node)
-        root = tl.maximum(tl.load(prior + width - 2) - (width - 1), 0)
+        root = tl.maximum(tl.load(prior + width - 2) - (width - 2), 0)
         tl.store(columns + group * slots + node, tl.where(node == 0, root, parent))
         # Negative taps name committed history, nonnegative taps name packed activations.
         ancestor = node
