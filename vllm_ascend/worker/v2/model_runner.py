@@ -1379,12 +1379,6 @@ class NPUModelRunner(GPUModelRunner):
         return pad_size
 
     def sample(self, hidden_states, input_batch, grammar_output):
-        result = self._sample_target(hidden_states, input_batch, grammar_output)
-        if self.spec_tree is not None:
-            self.speculator.commit_spec_tree(input_batch, result[1])
-        return result
-
-    def _sample_target(self, hidden_states, input_batch, grammar_output):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
@@ -1653,6 +1647,8 @@ class NPUModelRunner(GPUModelRunner):
         draft_tokens=None,
     ):
         """Update device state and refresh exact CPU counts when required."""
+        if self.spec_tree is not None:
+            self.speculator.commit_spec_tree(idx_mapping, query_start_loc, self.rejection_sampler.path, num_sampled)
         if (
             self.use_pp
             and not self.is_last_pp_rank

@@ -31,13 +31,20 @@ class AscendTreeVerifyMixin:
             counts[counts != self.tree.slots - 1] = -1
         else:
             counts[: batch.num_reqs][prefill] = -1
-            self.tree.slot_mappings = slots
+            # Root-only batches bypass rejection sampling and have no KV rows to move.
+            self.tree.slot_mappings = slots if batch.num_draft_tokens else None
             if self.kv_commit is None and batch.num_draft_tokens:
                 self.kv_commit = AscendKeyValueCommit(self.vllm_config, kv_config, self.draft_names)
         self.tree.prepare_step(batch, counts, num_tokens)
         return torch.from_numpy(counts)
 
-    def commit_tree_step(self, batch, num_sampled):
-        if batch.spec_tree_path is not None:
-            self.kv_commit.commit(batch, self.tree.slot_mappings)
-        AscendMambaCommit.commit(self.tree, batch, num_sampled)
+    def commit_tree_step(self, idx_mapping, query_start_loc, path, num_sampled):
+        slots = self.tree.slot_mappings
+        if slots is None:
+            # The sampler path still belongs to the previous batch. Convolution
+            # has already shifted the history and written the root in place.
+            self.tree.history[idx_mapping] = self.tree.initial
+            return
+        path = path[: idx_mapping.shape[0]]
+        self.kv_commit.commit(query_start_loc, path, slots)
+        AscendMambaCommit.commit(self.tree, idx_mapping, path, num_sampled)

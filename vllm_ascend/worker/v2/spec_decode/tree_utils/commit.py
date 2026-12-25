@@ -77,13 +77,12 @@ class AscendKeyValueCommit:
                             raise ValueError("MegaTree needs contiguous FA3 cache rows")
                         self.layers[cache.data_ptr()] = (i, cache)
 
-    def commit(self, batch, slots):
-        path = batch.spec_tree_path
+    def commit(self, query_start_loc, path, slots):
         for group, cache in self.layers.values():
-            _commit_rows[(batch.num_reqs, triton.cdiv(cache.stride(1), 256))](
+            _commit_rows[(path.shape[0], triton.cdiv(cache.stride(1), 256))](
                 cache,
                 slots[group],
-                batch.query_start_loc,
+                query_start_loc,
                 path,
                 cache.stride(0),
                 cache.shape[1],
@@ -95,21 +94,16 @@ class AscendKeyValueCommit:
 
 class AscendMambaCommit:
     @staticmethod
-    def commit(tree, batch, counts):
-        # A root-only decode must still advance the previous committed history.
-        n = batch.num_reqs
+    def commit(tree, idx_mapping, path, counts):
+        n = idx_mapping.shape[0]
         taps = tree.width - 1
-        path = batch.spec_tree_path
-        if path is None:
-            path = counts.new_zeros((n, 1))
         depth = counts[:n, None] - taps + tree.initial
         nodes = path.gather(1, depth.clamp_min(0).long())
         # The root follows the width-2 surviving prefix columns.
         history = taps - 1 + torch.where(depth >= 0, nodes, depth)
-        prefill = torch.from_numpy(batch.is_prefilling_np[:n]).to(history.device, non_blocking=True)
-        tree.history[batch.idx_mapping[:n]] = torch.where(
-            prefill[:, None] | (counts[:n, None] == 0), tree.initial, history
-        ).int()
+        # Prefill and root-only rows have no accepted draft nodes. Both use
+        # the leading history columns, including unsampled chunked prefill.
+        tree.history[idx_mapping] = torch.where(counts[:n, None] <= 1, tree.initial, history).int()
 
 
 def compact_draft_inputs(batch, hidden, aux):
