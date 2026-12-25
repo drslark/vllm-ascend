@@ -8,6 +8,47 @@ from vllm_ascend.worker.v2.spec_decode.tree_utils.commit import AscendMambaCommi
 from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import packed_rows
 
 
+def test_tree_budget_only_changes_target_width():
+    from vllm_ascend.attention.tree_attention.common_tree import (
+        enforce_tree_scheduler,
+        get_tree_spec_config,
+        max_decode_width,
+    )
+
+    class Config(SimpleNamespace):
+        @property
+        def num_speculative_tokens(self):
+            return self.speculative_config.num_speculative_tokens
+
+    for budget in (None, 1, 15, 32, 128):
+        config = Config(
+            speculative_config=SimpleNamespace(num_speculative_tokens=15),
+            scheduler_config=SimpleNamespace(scheduler_cls=None, async_scheduling=True),
+            additional_config={"tree_spec_config": {} if budget is None else {"budget": budget}},
+        )
+        target = get_tree_spec_config(config).target_config(config)
+        assert target.num_speculative_tokens == (budget or 15)
+        assert config.num_speculative_tokens == 15
+        assert max_decode_width(config) == 1 + max(15, budget or 15)
+        enforce_tree_scheduler(config)
+        if budget in (None, 15):
+            assert target is config
+            assert config.scheduler_config.scheduler_cls is None
+        else:
+            assert config.scheduler_config.scheduler_cls.endswith("TreeAsyncScheduler")
+
+
+def test_invalid_tree_budget():
+    import pytest
+
+    from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+
+    for budget in (0, 129, -1, True, 1.5):
+        config = SimpleNamespace(additional_config={"tree_spec_config": {"budget": budget}})
+        with pytest.raises(ValueError, match="tree_spec_config"):
+            get_tree_spec_config(config)
+
+
 def test_packed_rows_keep_zero_draft_decodes():
     counts = np.array([-1, 2, -1, 0, 1])
     assert packed_rows(counts).tolist() == [[-1, 0], [0, 0], [-1, 3], [1, 3], [2, 4]]
@@ -119,3 +160,22 @@ def test_verify_mixed_tree_on_npu():
     assert path.tolist() == [[-1] * 4, [0, 2, 4, -1], [0, -1, -1, -1]]
     assert sizes.tolist() == [0, 3, 1]
     assert sampled[1].tolist() == [12, 14, 15, 0]
+
+
+def test_tree_budget_independent_of_prediction_rows_on_npu():
+    import pytest
+
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        pytest.skip("Requires Triton Ascend")
+    from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import build_tree_from_sorted_child_scores
+
+    # All root children outrank any grandchild. Exercise both sides of depth 15.
+    ids = torch.arange(15 * 64, dtype=torch.int64, device="npu").view(1, 15, 64)
+    for budget in (7, 32):
+        slots = torch.arange(budget, device="npu").expand(1, 15, 64, budget).contiguous()
+        scores = -4.0 - slots.float() / 100
+        tokens = ids.new_full((1, budget), -1)
+        parents = torch.full((1, budget + 1), -1, dtype=torch.int32, device="npu")
+        build_tree_from_sorted_child_scores(ids, scores, slots, tokens, parents)
+        assert tokens.tolist() == [list(range(budget))]
+        assert parents.tolist() == [[-1] + [0] * budget]

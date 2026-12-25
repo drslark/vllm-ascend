@@ -198,6 +198,9 @@ class NPUModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
+        draft_config = vllm_config
+        if self.ascend_config.tree_spec_config is not None:
+            vllm_config = self.ascend_config.tree_spec_config.target_config(draft_config)
         state_cls = get_runner_model_state_cls(vllm_config)
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
@@ -284,9 +287,9 @@ class NPUModelRunner(GPUModelRunner):
         self.speculator: Any
         if self.speculator is not None:
             # vLLM already constructed the speculator with this request state.
-            if not can_reuse_speculator(self.vllm_config):
+            if not can_reuse_speculator(draft_config):
                 del self.speculator
-                self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
+                self.speculator = init_speculator(draft_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
             if (parents := getattr(self.speculator, "spec_tree_parents", None)) is not None:

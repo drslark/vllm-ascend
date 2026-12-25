@@ -38,7 +38,11 @@ from vllm_ascend.attention.context_parallel.generic_dcp import (
     _validate_initial_dcp_kv_interleave,
     prepare_producer_dcp_pool_identity,
 )
-from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
+from vllm_ascend.attention.tree_attention.common_tree import (
+    enforce_tree_scheduler,
+    get_tree_spec_config,
+    max_decode_width,
+)
 from vllm_ascend.device.hardware_profile import (
     DeviceAdaptorFamily,
     HardwareCapability,
@@ -555,6 +559,9 @@ class NPUPlatform(Platform):
             HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
             return
 
+        tree = get_tree_spec_config(vllm_config)
+        if tree is not None:
+            vllm_config = tree.target_config(vllm_config)
         super()._align_hybrid_block_size(vllm_config, backend_cls)
 
         if vllm_config.model_config.use_mla and vllm_config.model_config.hf_config.model_type == "kimi_k31":
@@ -661,6 +668,7 @@ class NPUPlatform(Platform):
         apply_model_overrides(vllm_config)
         _fix_upstream_eplb_config(vllm_config, ascend_config)
         _configure_scheduler(vllm_config, ascend_config)
+        enforce_tree_scheduler(vllm_config)
         _update_compilation_modes(vllm_config, ascend_config)
         _setup_compile_backend(
             vllm_config,
@@ -1884,9 +1892,5 @@ def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
     if max_num_seqs is None:
         return None
 
-    decode_query_len = 1
-    speculative_config = getattr(vllm_config, "speculative_config", None)
-    if speculative_config and speculative_config.num_speculative_tokens:
-        decode_query_len += speculative_config.num_speculative_tokens
-
+    decode_query_len = max_decode_width(vllm_config)
     return min(max_num_seqs * decode_query_len, 512)

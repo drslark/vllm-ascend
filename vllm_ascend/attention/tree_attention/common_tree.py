@@ -2,10 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+from copy import copy
 from typing import TYPE_CHECKING, Literal
 
 import torch
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import ConfigDict, Field, TypeAdapter
 from vllm.exceptions import VLLMValidationError
 
 from vllm_ascend.config_utils import config
@@ -24,7 +25,21 @@ def tree_spec_enabled(vllm_config: VllmConfig | None = None) -> bool:
 class TreeSpecConfig:
     """Configure MegaTree's fixed-width DFlash2 candidate lattice."""
 
+    budget: int | None = Field(default=None, ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
+
+    def target_config(self, config: VllmConfig) -> VllmConfig:
+        """Size target model, request buffers, caches and graphs from the node count.
+
+        DFlash2 keeps the original config, including its fixed query width.
+        Both models share the compilation context and cache configuration.
+        """
+        if self.budget is None or self.budget == config.num_speculative_tokens:
+            return config
+        target = copy(config)
+        target.speculative_config = copy(config.speculative_config)
+        target.speculative_config.num_speculative_tokens = self.budget
+        return target
 
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
         spec = vllm_config.speculative_config
@@ -99,3 +114,28 @@ def get_tree_spec_config(vllm_config: VllmConfig | None = None) -> TreeSpecConfi
         return _TREE_SPEC_CONFIG_ADAPTER.validate_python(additional_config["tree_spec_config"])
     except ValueError as exc:
         raise ValueError(f"Invalid additional_config.tree_spec_config: {exc}") from exc
+
+
+def max_decode_width(vllm_config: VllmConfig) -> int:
+    """Shared communication buffers must fit both draft and target forwards."""
+    spec = getattr(vllm_config, "speculative_config", None)
+    if spec is None or not spec.num_speculative_tokens:
+        return 1
+    tree = get_tree_spec_config(vllm_config)
+    if tree is None or tree.budget is None:
+        return 1 + spec.num_speculative_tokens
+    return 1 + max(spec.num_speculative_tokens, tree.budget)
+
+
+def enforce_tree_scheduler(vllm_config: VllmConfig) -> None:
+    tree = get_tree_spec_config(vllm_config)
+    if tree is None or tree.budget in (None, vllm_config.num_speculative_tokens):
+        return
+    runtime_scheduler = vllm_config.scheduler_config
+    tree_schedulers = (
+        "vllm_ascend.core.tree_scheduler.TreeScheduler",
+        "vllm_ascend.core.tree_scheduler.TreeAsyncScheduler",
+    )
+    if runtime_scheduler.scheduler_cls is not None and runtime_scheduler.scheduler_cls not in tree_schedulers:
+        raise ValueError("MegaTree requires the standard scheduler")
+    runtime_scheduler.scheduler_cls = tree_schedulers[bool(runtime_scheduler.async_scheduling)]
