@@ -350,6 +350,63 @@ class NPUModelRunner(GPUModelRunner):
     def pcp_manager_cls(self) -> type[AscendPCPManager]:
         return AscendPCPManager
 
+    def _init_runtime_state(self, *, eplb_models_added: bool, load_dummy_weights: bool) -> None:
+        # The pinned runner initializes rejection sampling inline. Keep its
+        # ordinary path untouched until it has the upstream tree branch.
+        if self.spec_tree is None:
+            return super()._init_runtime_state(
+                eplb_models_added=eplb_models_added, load_dummy_weights=load_dummy_weights
+            )
+
+        from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
+
+        # MegaTree is a single-pipeline-stage generation model. Its path must
+        # stay in the same request order as the target batch until commit.
+        if self.parallel_config.enable_batch_sharded_sampling and vllm_model_runner.batch_sharded_sampling_enabled(
+            self.vllm_config, self.model
+        ):
+            raise ValueError("MegaTree cannot commit batch-sharded sampling paths")
+        if self.vllm_config.watermark_config is not None:
+            raise ValueError("MegaTree target sampling does not apply watermarks")
+
+        self.model_state = vllm_model_runner.init_model_state(
+            self.vllm_config, self.model, self.encoder_cache, self.device
+        )
+        self.model_state.spec_tree = self.spec_tree
+        self.decode_query_len = self.spec_tree.parents.shape[1]
+        custom_logits_processors = vllm_model_runner.build_custom_logits_processors(
+            self.vllm_config, self.req_states, self.is_pooling_model, self.model_config.logits_processors or ()
+        )
+        self.sampler = vllm_model_runner.Sampler(
+            vllm_config=self.vllm_config,
+            max_num_reqs=self.max_num_reqs,
+            vocab_size=self.vocab_size,
+            device=self.device,
+            req_states=self.req_states,
+            logprobs_mode=self.model_config.logprobs_mode,
+            num_speculative_tokens=self.decode_query_len,
+            use_fp64_gumbel=self.model_config.use_fp64_gumbel,
+            enable_trace_replay=self.model_config.enable_trace_replay,
+            return_sampling_mask=self.model_config.return_sampling_mask,
+            custom_logits_processors=custom_logits_processors,
+        )
+        if self.model_state.custom_sampler(self.sampler) or custom_logits_processors:
+            raise ValueError("Tree decoding does not support model-specific samplers or custom logits processors")
+        self.rejection_sampler = TreeRejectionSampler(
+            self.sampler, self.max_num_reqs, self.spec_tree.parents.shape[1], self.device
+        )
+        self.prompt_logprobs_worker = vllm_model_runner.PromptLogprobsWorker(
+            self.max_num_reqs, self.device, logprobs_mode=self.model_config.logprobs_mode
+        )
+        self.structured_outputs_worker = vllm_model_runner.StructuredOutputsWorker(
+            vocab_size=self.vocab_size, mask_stride=self.decode_query_len
+        )
+        eplb_models_added |= self.eplb.maybe_register_model(self.model, self.model_config)
+        self.eplb.maybe_start_async_loop(eplb_models_added, load_dummy_weights)
+        vllm_model_runner.get_offloader().post_init()
+        if self.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
+            vllm_model_runner.compile_model_with_stock_torch(self.model, self.vllm_config)
+
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         expert_offload.validate_loading(self, load_dummy_weights)
         from vllm_ascend.model_executor.warmup.nz_warmup import (
@@ -405,14 +462,6 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
-        if self.spec_tree is not None:
-            from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
-
-            self.model_state.spec_tree = self.spec_tree
-            self.speculator.model_state = self.model_state
-            self.rejection_sampler = TreeRejectionSampler(
-                self.sampler, self.vllm_config.speculative_config, self.device
-            )
         if HAS_TILELANG:
             layers = [
                 layer

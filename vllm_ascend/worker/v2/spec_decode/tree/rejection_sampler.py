@@ -6,7 +6,6 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
-from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
 
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 
@@ -48,8 +47,12 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 
-class TreeRejectionSampler(RejectionSampler):
+class TreeRejectionSampler:
     """Verify a tree against target samples and record the accepted path."""
+
+    def __init__(self, sampler, max_num_reqs: int, tree_size: int, device: torch.device):
+        self.sampler = sampler
+        self.path = torch.empty((max_num_reqs, tree_size), dtype=torch.int32, device=device)
 
     def __call__(
         self,
@@ -62,9 +65,9 @@ class TreeRejectionSampler(RejectionSampler):
         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
         num_reqs = input_batch.num_reqs
         parents = input_batch.spec_tree_parents
-        width = self.num_speculative_steps + 1
+        width = self.path.shape[1]
         sampled = torch.zeros((num_reqs, width), dtype=torch.long, device=logits.device)
-        path = torch.full_like(sampled, -1, dtype=torch.int32)
+        path = self.path[:num_reqs].fill_(-1)
         num_sampled = path.new_empty(num_reqs)
         cu = input_batch.cu_num_logits[: num_reqs + 1]
         num_logits = cu[1:] - cu[:-1]

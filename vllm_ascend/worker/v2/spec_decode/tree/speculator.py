@@ -87,7 +87,6 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         )
         # DFlash.propose builds the active graph's FA3 tiling once after context preparation.
         self.supports_decode_metadata_update = False
-        self.model_state = model_state
         model_state.draft_names = self.draft_attn_layer_names
 
     def propose(

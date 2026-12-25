@@ -104,6 +104,44 @@ def test_conv_history_fits_standard_dflash_state():
         assert torch.equal(cache[tree.history[0].long()], expected)
 
 
+def test_tree_sampler_reuses_path_without_stale_nodes():
+    from unittest.mock import patch
+
+    from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
+
+    sampler = SimpleNamespace(
+        compute_nans=False,
+        req_states=SimpleNamespace(prefill_len=SimpleNamespace(gpu=torch.tensor([1]))),
+        sampling_states=SimpleNamespace(temperature=SimpleNamespace(np=np.array([0.0]))),
+    )
+    verify = TreeRejectionSampler(sampler, 8, 33, torch.device("cpu"))
+    batch = SimpleNamespace(
+        num_reqs=1,
+        idx_mapping_np=np.array([0]),
+        idx_mapping=torch.tensor([0]),
+        seq_lens=torch.tensor([8]),
+        spec_tree_parents=torch.tensor([[-1, 0, 0, 1, 2] + [0] * 28]),
+        input_ids=torch.tensor([10, 11, 12, 13, 14]),
+        logits_indices=torch.arange(5),
+        query_start_loc=torch.tensor([0, 5]),
+        cu_num_logits=torch.tensor([0, 5]),
+    )
+    paths = iter(([0, 2, 4], [0]))
+
+    def walk(parents, tokens, targets, cu, active, path, sampled, sizes, slots, width, block):
+        nodes = next(paths)
+        path[0, : len(nodes)] = torch.tensor(nodes)
+        sizes[0] = len(nodes)
+
+    with patch("vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler._walk") as kernel:
+        kernel.__getitem__.return_value.side_effect = walk
+        for count in (3, 1):
+            result = verify(torch.zeros(5, 16), batch)
+            assert result.num_rejected.item() == 5 - count
+            assert batch.spec_tree_path.data_ptr() == verify.path.data_ptr()
+            assert batch.spec_tree_path[0, count:].tolist() == [-1] * (33 - count)
+
+
 def test_verify_mixed_tree_on_npu():
     import pytest
 
