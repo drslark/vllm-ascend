@@ -2,11 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 import torch
-from pydantic import ConfigDict, Field, TypeAdapter
+from pydantic import ConfigDict, TypeAdapter
 from vllm.exceptions import VLLMValidationError
 
 from vllm_ascend.config_utils import config
@@ -14,10 +13,6 @@ from vllm_ascend.config_utils import config
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.sampling_params import SamplingParams
-
-
-def align_up(value: int, alignment: int = 128) -> int:
-    return ((value + alignment - 1) // alignment) * alignment
 
 
 def tree_spec_enabled(vllm_config: VllmConfig | None = None) -> bool:
@@ -29,7 +24,6 @@ def tree_spec_enabled(vllm_config: VllmConfig | None = None) -> bool:
 class TreeSpecConfig:
     """Configure MegaTree's fixed-width DFlash2 candidate lattice."""
 
-    budget: int = Field(ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
 
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
@@ -105,78 +99,3 @@ def get_tree_spec_config(vllm_config: VllmConfig | None = None) -> TreeSpecConfi
         return _TREE_SPEC_CONFIG_ADAPTER.validate_python(additional_config["tree_spec_config"])
     except ValueError as exc:
         raise ValueError(f"Invalid additional_config.tree_spec_config: {exc}") from exc
-
-
-@dataclass(frozen=True)
-class TreeShape:
-    """Separate draft depth from the root-excluded tree budget.
-
-    Node 0 is the accepted root; token/parent/depth storage contains nodes
-    1..B. The DFlash2 draft runs one anchor query and one query per draft step.
-    """
-
-    draft_depth: int
-    draft_node_budget: int
-
-    def __post_init__(self) -> None:
-        if self.draft_depth != 15 or not 1 <= self.draft_node_budget <= 128:
-            raise ValueError("MegaTree requires draft depth 15 and a node budget from 1 through 128")
-
-    @property
-    def draft_query_width(self) -> int:
-        """DFlash2 projects one anchor followed by all draft positions."""
-        return 1 + self.draft_depth
-
-    @property
-    def target_verification_width(self) -> int:
-        """Maximum target rows per request, including its accepted root."""
-        return 1 + self.draft_node_budget
-
-    @classmethod
-    def from_config(cls, vllm_config: VllmConfig) -> TreeShape | None:
-        """Resolve early platform defaults without requiring Ascend's singleton."""
-        tree_config = get_tree_spec_config(vllm_config)
-        if tree_config is None:
-            return None
-        spec = vllm_config.speculative_config
-        if spec is None or spec.num_speculative_tokens is None:
-            raise ValueError("MegaTree requires speculative_config with num_speculative_tokens=15")
-        return cls(draft_depth=spec.num_speculative_tokens, draft_node_budget=tree_config.budget)
-
-
-def ensure_tree_capture_sizes(vllm_config: VllmConfig) -> None:
-    from vllm.config.compilation import CUDAGraphMode
-
-    compilation = vllm_config.compilation_config
-    shape = TreeShape.from_config(vllm_config)
-    if shape is not None and compilation.cudagraph_capture_sizes and compilation.cudagraph_mode != CUDAGraphMode.NONE:
-        # The target verifies B+1 rows and the parallel draft runs D+1.
-        # Keep both gears when a deployment reuses its previous size list.
-        # An explicitly configured ceiling and the scheduler limit still apply.
-        limit = vllm_config.scheduler_config.max_num_batched_tokens
-        if compilation.max_cudagraph_capture_size is not None:
-            limit = min(limit, compilation.max_cudagraph_capture_size)
-        widths = (shape.target_verification_width, shape.draft_query_width)
-        compilation.cudagraph_capture_sizes = sorted(
-            set(compilation.cudagraph_capture_sizes).union(w for w in widths if w <= limit)
-        )
-
-
-def enforce_tree_scheduler(vllm_config: VllmConfig) -> None:
-    if get_tree_spec_config(vllm_config) is None:
-        return
-    runtime_scheduler = vllm_config.scheduler_config
-    tree_schedulers = (
-        "vllm_ascend.core.tree_scheduler.TreeScheduler",
-        "vllm_ascend.core.tree_scheduler.TreeAsyncScheduler",
-    )
-    if runtime_scheduler.scheduler_cls is not None and runtime_scheduler.scheduler_cls not in tree_schedulers:
-        raise ValueError("MegaTree requires the standard scheduler")
-    runtime_scheduler.scheduler_cls = tree_schedulers[bool(runtime_scheduler.async_scheduling)]
-
-
-def widen_decode_query_len_for_tree(vllm_config: VllmConfig, decode_query_len: int) -> int:
-    shape = TreeShape.from_config(vllm_config)
-    if shape is not None:
-        return max(decode_query_len, shape.target_verification_width)
-    return decode_query_len

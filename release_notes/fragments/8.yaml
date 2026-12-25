@@ -1,4 +1,4 @@
 pr: 8
 entries:
   - category: feature
-    text: Added experimental MegaTree decoding for BF16 Qwen3.5 with DFlash2 on Model Runner V2. Set tree_spec_config.budget in --additional-config and pass --no-enable-prefix-caching.
+    text: Added experimental MegaTree decoding for BF16 Qwen3.5 with DFlash2 on Model Runner V2. Set tree_spec_config to an empty object in --additional-config with num_speculative_tokens=15 and pass --no-enable-prefix-caching.

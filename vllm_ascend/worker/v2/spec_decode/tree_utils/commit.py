@@ -104,9 +104,12 @@ class AscendMambaCommit:
             path = counts.new_zeros((n, 1))
         depth = counts[:n, None] - taps + tree.initial
         nodes = path.gather(1, depth.clamp_min(0).long())
-        history = taps + torch.where(depth >= 0, nodes, depth)
+        # The root follows the width-2 surviving prefix columns.
+        history = taps - 1 + torch.where(depth >= 0, nodes, depth)
         prefill = torch.from_numpy(batch.is_prefilling_np[:n]).to(history.device, non_blocking=True)
-        tree.history[batch.idx_mapping[:n]] = torch.where(prefill[:, None], tree.initial, history).int()
+        tree.history[batch.idx_mapping[:n]] = torch.where(
+            prefill[:, None] | (counts[:n, None] == 0), tree.initial, history
+        ).int()
 
 
 def compact_draft_inputs(batch, hidden, aux):

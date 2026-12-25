@@ -26,7 +26,6 @@ from vllm_ascend.attention.flash_attention_v3 import (
     AscendFlashAttentionMetadataBuilder,
     _get_window_size,
 )
-from vllm_ascend.attention.tree_attention.common_tree import TreeShape
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 
 
@@ -198,21 +197,6 @@ class AscendTreeDraftFA3AttentionImpl(AscendFlashAttentionImpl):
 
 class AscendTreeVerifyFA3AttentionMetadataBuilder(AscendFlashAttentionMetadataBuilder):
     """Build a final blocked mask only for target batches that verify a tree."""
-
-    def __init__(
-        self,
-        kv_cache_spec: AttentionSpec,
-        layer_names: list[str],
-        vllm_config: VllmConfig,
-        device: torch.device,
-    ):
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        shape = TreeShape.from_config(vllm_config)
-        if shape is None:
-            raise ValueError("Tree FA3 verification requires tree_spec_config")
-        # The stock builder sizes FULL_DECODE_ONLY tiling by draft depth.
-        # Target graphs replay budget + 1 queries and must reuse that tiling.
-        self.capture_query_len = shape.target_verification_width
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         mask = common_attn_metadata.tree_mask

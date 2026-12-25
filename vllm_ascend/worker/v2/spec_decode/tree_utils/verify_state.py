@@ -5,8 +5,6 @@ import numpy as np
 import torch
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 
-from vllm_ascend.attention.tree_attention.common_tree import TreeShape
-
 from .commit import AscendKeyValueCommit, AscendMambaCommit
 from .tree import AscendTreeState
 
@@ -14,9 +12,8 @@ from .tree import AscendTreeState
 class AscendTreeVerifyMixin:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        shape = TreeShape.from_config(self.vllm_config)
         self.tree = AscendTreeState(
-            self.vllm_config, self.num_accepted_tokens_gpu.device, shape.target_verification_width
+            self.vllm_config, self.num_accepted_tokens_gpu.device, self.vllm_config.num_speculative_tokens + 1
         )
         self.kv_commit = None
         self.draft_names = set()

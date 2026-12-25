@@ -85,7 +85,7 @@ def _supports_tensor_layout(
     # The reserved node columns must hold every token, else a row would lose
     # tokens to the loop bound instead of being reported.
     _, _, columns = _state_layout(conv_state)
-    nodes = columns - (width - 1)
+    nodes = columns - (width - 2)
     return nodes >= 1 and tokens <= rows * nodes
 
 
@@ -151,13 +151,14 @@ def _tree_conv_kernel(
     if width > 4:
         source_3 = tl.load(prefix + 3).to(tl.int64)
         anchor_3 = tl.load(base + source_3 * stride_column, mask=live, other=0.0)
-    tl.store(base, anchor_0, mask=live)
+    # Every accepted path includes the root. Only the newest width-2 old
+    # activations can survive this step. Keep all taps in registers for convolution.
     if width > 2:
-        tl.store(base + stride_column, anchor_1, mask=live)
+        tl.store(base, anchor_1, mask=live)
     if width > 3:
-        tl.store(base + 2 * stride_column, anchor_2, mask=live)
+        tl.store(base + stride_column, anchor_2, mask=live)
     if width > 4:
-        tl.store(base + 3 * stride_column, anchor_3, mask=live)
+        tl.store(base + 2 * stride_column, anchor_3, mask=live)
 
     # One weight vector per tap, reused across the nodes of this request.
     weight_0 = tl.load(weight_ptr + lane.to(tl.int64) * stride_weight_dim, mask=channel, other=0.0).to(tl.float32)
@@ -243,7 +244,7 @@ def _tree_conv_kernel(
             acc.to(out_ptr.dtype.element_ty),
             mask=node_live,
         )
-        # Keep this node's activation at column ``width - 1 + node``: the next
+        # Keep this node's activation at column ``width - 2 + node``: the next
         # step's anchor reads it as the accepted node's history. Columns past a
         # row's nodes keep the previous step's values and are never read.
         own = tl.load(
@@ -251,7 +252,7 @@ def _tree_conv_kernel(
             mask=node_live,
             other=0.0,
         )
-        tl.store(base + (width - 1 + node) * stride_column, own, mask=node_live)
+        tl.store(base + (width - 2 + node) * stride_column, own, mask=node_live)
 
 
 def tree_causal_conv1d_triton(
@@ -302,7 +303,7 @@ def tree_causal_conv1d_triton(
         tokens - 1,
         # Reserved node columns, bounded by the token count (a row cannot hold
         # more tokens than the whole batch).
-        min(columns - (width - 1), tokens),
+        min(columns - (width - 2), tokens),
         conv_dim=conv_dim,
         width=width,
         has_bias=bias is not None,

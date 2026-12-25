@@ -11,7 +11,7 @@ from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.logger import logger
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
-from vllm_ascend.attention.tree_attention.common_tree import TreeShape, get_tree_spec_config
+from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import (
     AscendDFlashSpeculator,
 )
@@ -32,36 +32,20 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
 
         tree_cfg = get_tree_spec_config(vllm_config)
         assert tree_cfg is not None
-        self.tree_shape = TreeShape(self.num_speculative_steps, tree_cfg.budget)
         self.candidate_size = tree_cfg.candidate_size
-        budget = self.tree_shape.draft_node_budget
-        width = self.tree_shape.target_verification_width
-
+        width = self.num_speculative_steps + 1
         self.tree_builder: DFlash2MegaTreeBuilder
         # Persistent so FULL replay can update hidden without re-entering Python.
         self._draft_hidden_buf = torch.empty(
-            self.max_num_reqs * self.tree_shape.draft_query_width,
+            self.max_num_reqs * width,
             self.hidden_size,
             dtype=self.dtype,
             device=device,
         )
-        # The draft forward still projects every depth. Its published tokens
-        # have exactly B columns, including when B is smaller than that depth.
-        if budget != self.draft_tokens.shape[1]:
-            self.draft_tokens = torch.zeros(
-                self.max_num_reqs,
-                budget,
-                dtype=self.draft_tokens.dtype,
-                device=device,
-            )
         # Scratch is in draft batch order. Only parents survive in request order.
         self._parents = torch.full((self.max_num_reqs, width), -1, dtype=torch.int32, device=device)
-        self.spec_tree_parents = torch.arange(-1, budget, dtype=torch.int32, device=device).repeat(self.max_num_reqs, 1)
-        logger.info(
-            "MegaTree enabled: depth=%d candidates=%d budget=%d",
-            self.tree_shape.draft_depth,
-            self.candidate_size,
-            budget,
+        self.spec_tree_parents = torch.arange(-1, self.num_speculative_steps, dtype=torch.int32, device=device).repeat(
+            self.max_num_reqs, 1
         )
 
     def load_draft_model(
@@ -126,8 +110,6 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
-        if num_speculative_tokens:
-            num_speculative_tokens = self.tree_shape.draft_depth
         if not dummy_run and getattr(input_batch, "spec_tree_path", None) is not None:
             from vllm_ascend.worker.v2.spec_decode.tree_utils.commit import compact_draft_inputs
 
@@ -192,7 +174,7 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
 
     def _build_tree_from_draft_hidden_states(self, num_reqs: int) -> None:
         """Project the DFlash2 candidate lattice and build the next tree."""
-        depth = self.tree_shape.draft_depth
+        depth = self.num_speculative_steps
         num_sample = num_reqs * depth
         hidden = self._draft_hidden_buf[self.sample_indices[:num_sample]]
         candidate_ids, logits = self.model.compute_candidates(hidden, top_k=self.candidate_size)
