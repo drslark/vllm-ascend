@@ -415,7 +415,7 @@ class NPUModelRunner(GPUModelRunner):
             self.model_state.spec_tree = self.spec_tree
             self.speculator.model_state = self.model_state
             self.rejection_sampler = TreeRejectionSampler(
-                self.sampler, self.vllm_config.speculative_config, self.device
+                self.sampler, self.max_num_reqs, self.spec_tree.parents.shape[1], self.device
             )
         if HAS_TILELANG:
             layers = [
