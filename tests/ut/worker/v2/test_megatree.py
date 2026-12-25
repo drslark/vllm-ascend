@@ -70,17 +70,21 @@ def test_history_tracks_nodes_not_accepted_length():
     tree = SimpleNamespace(
         width=4, initial=torch.arange(3, dtype=torch.int32), history=torch.zeros(3, 3, dtype=torch.int32)
     )
-    batch = SimpleNamespace(
-        num_reqs=3,
-        idx_mapping=torch.tensor([2, 0, 1]),
-        spec_tree_path=torch.tensor([[0, 2, 5], [0, -1, -1], [0, 4, -1]]),
-        is_prefilling_np=np.array([False, True, False]),
-    )
-    AscendMambaCommit.commit(tree, batch, torch.tensor([3, 1, 2]))
+    idx_mapping = torch.tensor([2, 0, 1])
+    path = torch.tensor([[0, 2, 5], [-1, -1, -1], [0, 4, -1]])
+    AscendMambaCommit.commit(tree, idx_mapping, path, torch.tensor([3, 0, 2]))
     assert tree.history.tolist() == [[0, 1, 2], [1, 2, 6], [2, 4, 7]]
-    batch.spec_tree_path = None
-    AscendMambaCommit.commit(tree, batch, torch.ones(3, dtype=torch.int32))
-    assert tree.history.tolist() == [[0, 1, 2], [0, 1, 2], [0, 1, 2]]
+
+
+def test_root_only_commit_ignores_previous_path():
+    from vllm_ascend.worker.v2.spec_decode.tree_utils.verify_state import AscendTreeVerifyMixin
+
+    tree = SimpleNamespace(slot_mappings=None, initial=torch.arange(3), history=torch.tensor([[2, 4, 7], [1, 2, 6]]))
+    state = SimpleNamespace(tree=tree)
+    AscendTreeVerifyMixin.commit_tree_step(
+        state, torch.tensor([1]), torch.tensor([0, 1]), torch.tensor([[0, 2, 5]]), torch.tensor([1])
+    )
+    assert tree.history.tolist() == [[2, 4, 7], [0, 1, 2]]
 
 
 def test_draft_compaction_skips_siblings_and_preserves_long_prefill():
@@ -101,7 +105,7 @@ def test_draft_compaction_skips_siblings_and_preserves_long_prefill():
 
 def test_conv_history_fits_standard_dflash_state():
     tree = SimpleNamespace(width=4, initial=torch.arange(3, dtype=torch.int32), history=torch.arange(3).int()[None])
-    batch = SimpleNamespace(num_reqs=1, idx_mapping=torch.tensor([0]), is_prefilling_np=np.array([False]))
+    idx_mapping = torch.tensor([0])
     # 3 initial taps plus 15 speculative columns. The root always survives.
     cache = torch.arange(18)
     expected = cache[:3].clone()
@@ -110,8 +114,7 @@ def test_conv_history_fits_standard_dflash_state():
         prefix = cache[tree.history[0].long()]
         cache[:2] = prefix[1:]
         cache[2:] = inputs
-        batch.spec_tree_path = torch.tensor([path]) if len(path) > 1 else None
-        AscendMambaCommit.commit(tree, batch, torch.tensor([len(path)]))
+        AscendMambaCommit.commit(tree, idx_mapping, torch.tensor([path]), torch.tensor([len(path)]))
         expected = torch.cat((expected, inputs[path]))[-3:]
         assert torch.equal(cache[tree.history[0].long()], expected)
 

@@ -136,8 +136,8 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             self.spec_tree_parents[input_batch.idx_mapping] = self._parents[: input_batch.num_reqs]
         return tokens
 
-    def commit_spec_tree(self, input_batch, num_sampled):
-        self.model_state.commit_tree_step(input_batch, num_sampled)
+    def commit_spec_tree(self, idx_mapping, query_start_loc, path, num_sampled):
+        self.model_state.commit_tree_step(idx_mapping, query_start_loc, path, num_sampled)
 
     def _prepare_graph_replay(
         self,
