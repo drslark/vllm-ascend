@@ -1,0 +1,104 @@
+# SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+
+from vllm_ascend.worker.v2.spec_decode.tree_utils.commit import AscendMambaCommit, compact_draft_inputs
+from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import packed_rows
+
+
+def test_packed_rows_keep_zero_draft_decodes():
+    counts = np.array([-1, 2, -1, 0, 1])
+    assert packed_rows(counts).tolist() == [[-1, 0], [0, 0], [-1, 3], [1, 3], [2, 4]]
+
+
+def test_history_tracks_nodes_not_accepted_length():
+    tree = SimpleNamespace(
+        width=4, initial=torch.arange(3, dtype=torch.int32), history=torch.zeros(3, 3, dtype=torch.int32)
+    )
+    batch = SimpleNamespace(
+        num_reqs=3,
+        idx_mapping=torch.tensor([2, 0, 1]),
+        spec_tree_path=torch.tensor([[0, 2, 5], [0, -1, -1], [0, 4, -1]]),
+        is_prefilling_np=np.array([False, True, False]),
+    )
+    AscendMambaCommit.commit(tree, batch, torch.tensor([3, 1, 2]))
+    assert tree.history.tolist() == [[0, 1, 2], [2, 3, 7], [3, 5, 8]]
+    batch.spec_tree_path = None
+    AscendMambaCommit.commit(tree, batch, torch.ones(3, dtype=torch.int32))
+    assert tree.history.tolist() == [[0, 1, 2], [1, 2, 3], [1, 2, 3]]
+
+
+def test_draft_compaction_skips_siblings_and_preserves_long_prefill():
+    hidden = torch.arange(40).unsqueeze(1)
+    aux = hidden.clone() + 100
+    batch = SimpleNamespace(
+        num_tokens=40,
+        num_reqs=2,
+        query_start_loc=torch.tensor([0, 34, 40]),
+        spec_tree_path=torch.tensor([[0, -1, -1], [0, 2, 5]]),
+        positions=torch.tensor([*range(34), 10, 11, 11, 12, 12, 12]),
+    )
+    compact_draft_inputs(batch, hidden, [aux])
+    assert hidden[:37, 0].tolist() == [*range(34), 34, 36, 39]
+    assert torch.equal(aux, hidden + 100)
+    assert batch.positions.tolist()[:37] == [*range(34), 10, 11, 12]
+
+
+def test_verify_mixed_tree_on_npu():
+    import pytest
+
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        pytest.skip("Requires Triton Ascend")
+    from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import _walk
+    from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs, AscendTreeState
+
+    def device(values):
+        return torch.tensor(values, device="npu", dtype=torch.int32)
+
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=3, max_num_batched_tokens=64),
+        model_config=SimpleNamespace(max_model_len=128, hf_text_config=SimpleNamespace(linear_conv_kernel_dim=4)),
+    )
+    tree = AscendTreeState(config, "npu", 5)
+    tree.history[1] = device([1, 3, 5])
+    inputs = AscendSpecTreeInputs(device([[-1, 0, 0, 1, 2], [-1, 0, 1, 2, 3], [-1, 0, 1, 2, 3]]))
+    batch = SimpleNamespace(
+        num_reqs=3,
+        num_reqs_after_padding=3,
+        num_draft_tokens=4,
+        idx_mapping=device([2, 0, 1]),
+        query_start_loc_np=np.array([0, 34, 39, 40]),
+        query_start_loc=device([0, 34, 39, 40]),
+        seq_lens=device([34, 8, 9]),
+        seq_lens_np=np.array([34, 8, 9]),
+        positions=device([*range(34), 3, 4, 5, 6, 7, 8]),
+        cu_num_logits=device([0, 1, 6, 7]),
+    )
+    inputs.apply(batch, False)
+    tree.prepare_step(batch, np.array([-1, 4, 0]), 40)
+    assert batch.positions[34:].tolist() == [3, 4, 4, 5, 5, 8]
+    assert tree.active_mask[33, :35].tolist() == [0] * 34 + [1]
+    assert tree.active_mask[38, :8].tolist() == [0, 0, 0, 0, 1, 0, 1, 0]
+    assert tree.columns[1, 0].item() == 2
+    assert tree.windows[4].tolist() == [-1, 0, 2, 4]
+    sizes = device([0, 0, 0])
+    sampled = device([[0] * 4] * 3)
+    path = device([[-1] * 4] * 3)
+    _walk[(3,)](
+        batch.spec_tree_parents,
+        device([8, 10, 11, 12, 13, 14, 30]),
+        device([9, 12, 90, 14, 91, 15, 31]),
+        batch.cu_num_logits,
+        device([0, 1, 1]).bool(),
+        path,
+        sampled,
+        sizes,
+        5,
+        4,
+        8,
+    )
+    assert path.tolist() == [[-1] * 4, [0, 2, 4, -1], [0, -1, -1, -1]]
+    assert sizes.tolist() == [0, 3, 1]
+    assert sampled[1].tolist() == [12, 14, 15, 0]
