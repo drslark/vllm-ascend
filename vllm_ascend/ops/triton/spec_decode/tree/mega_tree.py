@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fused DFlash2 scoring and best-first tree search."""
+"""Fused DFlash2 scoring and budgeted best-first search."""
 
 import torch
 from vllm.triton_utils import tl, triton
@@ -76,13 +76,14 @@ def _add_edge(prefix, edge):
     return tl.where(score == score, tl.maximum(score, low), low)
 
 
-@triton.jit(do_not_specialize=["token_stride"])
+@triton.jit(do_not_specialize=["budget", "token_stride"])
 def _build_tree_best_first_kernel(
     ids,
     values,
     slot_ids,
     out_tokens,
     out_parents,
+    budget,
     token_stride,
     DRAFT_DEPTH: tl.constexpr,
     NUM_CANDIDATES_PER_DEPTH: tl.constexpr,
@@ -101,7 +102,7 @@ def _build_tree_best_first_kernel(
     descriptor = tl.full((LANES,), 0, tl.int32)
     # Child row probabilities are sorted. Adding the same prefix preserves
     # this order. Rounded ties are resolved in favor of the earlier child.
-    for node in tl.range(1, DRAFT_DEPTH + 1):
+    for node in tl.range(1, budget + 1):
         best = tl.max(pending, 0)
         parent = tl.min(tl.where(pending == best, lane, LANES), 0)
         own = lane == parent
@@ -129,26 +130,28 @@ def _build_tree_best_first_kernel(
     token_index = descriptor % ID_BLOCK
     all_tokens = tl.arange(0, ID_BLOCK)
     ids_ub = tl.load(ids + all_tokens, all_tokens < DRAFT_DEPTH * NUM_CANDIDATES_PER_DEPTH, other=0).to(tl.int32)
-    valid = lane < DRAFT_DEPTH
+    valid = lane < budget
     tl.store(out_tokens + req * token_stride + lane, tl.gather(ids_ub, token_index, 0), valid)
-    tl.store(out_parents + req * (DRAFT_DEPTH + 1) + lane + 1, descriptor // ID_BLOCK, valid)
+    tl.store(out_parents + req * (budget + 1) + lane + 1, descriptor // ID_BLOCK, valid)
 
 
 def build_tree_from_sorted_child_scores(
     candidate_token_ids, sorted_child_log_probs, sorted_child_candidate_slots, tokens, parents
 ):
     requests, depth, candidates = candidate_token_ids.shape
+    budget = tokens.shape[1]
     _build_tree_best_first_kernel[(requests,)](
         candidate_token_ids,
         sorted_child_log_probs,
         sorted_child_candidate_slots,
         tokens,
         parents,
+        budget,
         tokens.stride(0),
         depth,
         candidates,
         sorted_child_log_probs.shape[-1],
-        max(32, triton.next_power_of_2(depth)),
+        max(32, triton.next_power_of_2(budget)),
         triton.next_power_of_2(depth * candidates),
         enable_auto_bind_sub_block=False,
     )
@@ -164,12 +167,12 @@ def build_dflash2_tree(
     tokens,
     parents,
 ):
-    """Select as many non-root nodes as the draft model has prediction rows."""
+    """Fill each request's configured budget from its normalized transition rows."""
     corrections = _compute_dflash2_transition_bias(
         candidate_ids, projected_hidden, root_token_ids, predecessor_codebook, successor_codebook
     )
     scores = corrections.float() + unary_logits.float().unsqueeze(2)
-    # No parent can contribute more siblings than there are output nodes.
-    width = candidate_ids.shape[1]
+    # A parent can contribute at most one sibling per available output slot.
+    width = min(candidate_ids.shape[-1], tokens.shape[1])
     values, slots = torch.topk(torch.log_softmax(scores, dim=-1), width, dim=-1, sorted=True)
     return build_tree_from_sorted_child_scores(candidate_ids, values, slots, tokens, parents)

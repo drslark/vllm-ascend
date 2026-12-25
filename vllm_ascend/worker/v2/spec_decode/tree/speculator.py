@@ -33,20 +33,20 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         tree_cfg = get_tree_spec_config(vllm_config)
         assert tree_cfg is not None
         self.candidate_size = tree_cfg.candidate_size
-        width = self.num_speculative_steps + 1
+        budget = tree_cfg.budget or self.num_speculative_steps
+        if budget != self.num_speculative_steps:
+            self.draft_tokens = self.draft_tokens.new_zeros((self.max_num_reqs, budget))
         self.tree_builder: DFlash2MegaTreeBuilder
         # Persistent so FULL replay can update hidden without re-entering Python.
         self._draft_hidden_buf = torch.empty(
-            self.max_num_reqs * width,
+            self.max_num_reqs * self.num_query_per_req,
             self.hidden_size,
             dtype=self.dtype,
             device=device,
         )
         # Scratch is in draft batch order. Only parents survive in request order.
-        self._parents = torch.full((self.max_num_reqs, width), -1, dtype=torch.int32, device=device)
-        self.spec_tree_parents = torch.arange(-1, self.num_speculative_steps, dtype=torch.int32, device=device).repeat(
-            self.max_num_reqs, 1
-        )
+        self._parents = torch.full((self.max_num_reqs, budget + 1), -1, dtype=torch.int32, device=device)
+        self.spec_tree_parents = torch.arange(-1, budget, dtype=torch.int32, device=device).repeat(self.max_num_reqs, 1)
 
     def load_draft_model(
         self,
@@ -131,7 +131,7 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             skip_attn_for_dummy_run,
             mm_inputs,
             is_profile=is_profile,
-            num_speculative_tokens=num_speculative_tokens,
+            num_speculative_tokens=self.num_speculative_steps if num_speculative_tokens else num_speculative_tokens,
         )
         if not dummy_run and num_speculative_tokens != 0:
             self.spec_tree_parents[input_batch.idx_mapping] = self._parents[: input_batch.num_reqs]
