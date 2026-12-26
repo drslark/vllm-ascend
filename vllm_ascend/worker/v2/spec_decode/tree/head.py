@@ -9,8 +9,8 @@ if TYPE_CHECKING:
     from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 
 
-class DFlash2MegaTreeBuilder:
-    """Project the DFlash2 hidden states and construct a tree on device."""
+class MegaTreeHead:
+    """Ascend counterpart of vLLM's ``TreeHead``."""
 
     def __init__(self, model: "DFlash2Qwen3ForCausalLM") -> None:
         selector = model.model.candidate_selector
@@ -27,7 +27,7 @@ class DFlash2MegaTreeBuilder:
             ):
                 raise ValueError("MegaTree requires contiguous rank-256 BF16 codebooks on Ascend")
 
-    def build(
+    def draft(
         self,
         candidate_ids: torch.Tensor,
         unary_logits: torch.Tensor,
