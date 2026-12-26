@@ -559,7 +559,9 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
             num_decode_draft_tokens_cpu = self.record_tree_step(
                 input_batch, is_prefilling_np, num_reqs, num_tokens, for_capture, slot_mappings, kv_cache_config
             )
-            tree_mask = self.tree.active_mask
+            from vllm_ascend.attention.tree_attention.fa3_tree import build_tree_visibility_mask
+
+            tree_mask = build_tree_visibility_mask(input_batch, num_tokens)
             num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
         elif (
             not for_capture
