@@ -1344,10 +1344,6 @@ class NPUModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
 
-        # Defer the tree RoPE lookup until apply() replaces linear positions with depths.
-        if self.spec_tree is None:
-            update_cos_sin(input_batch.positions)
-
         return input_batch
 
     def prepare_inputs(
@@ -1364,13 +1360,13 @@ class NPUModelRunner(GPUModelRunner):
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
     def prepare_attn(self, input_batch):
-        # Siblings share a RoPE position but need distinct KV slots.
-        # TODO(vllm-project/vllm#71940): Delete this hook when execute_model calls
-        # spec_tree.apply() after slot mapping. Keep update_cos_sin after that call.
+        # Siblings share a RoPE position but need distinct KV slots. Apply any
+        # tree position remapping first, then update RoPE exactly once from the
+        # final positions for both tree and non-tree batches.
         result = super().prepare_attn(input_batch)
         if self.spec_tree is not None:
             self.spec_tree.apply(input_batch, dummy_run=False)
-            update_cos_sin(input_batch.positions)
+        update_cos_sin(input_batch.positions)
         return result
 
     def _lmhead_tp_max_num_logits(self) -> int:
