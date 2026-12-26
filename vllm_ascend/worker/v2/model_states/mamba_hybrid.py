@@ -554,7 +554,16 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         num_scheduled_spec_tokens = self.vllm_config.num_scheduled_spec_tokens
         # PCP local SFA rows can repeat or omit requests. Only the global
         # Mamba pass consumes the per-request draft counts retained by vLLM #75226.
-        if (
+        tree_mask = None
+        if getattr(input_batch, "spec_tree_parents", None) is not None:
+            num_decode_draft_tokens_cpu = self.record_tree_step(
+                input_batch, is_prefilling_np, num_reqs, num_tokens, for_capture, slot_mappings, kv_cache_config
+            )
+            from vllm_ascend.attention.tree_attention.fa3_tree import build_tree_visibility_mask
+
+            tree_mask = build_tree_visibility_mask(input_batch, num_tokens)
+            num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
+        elif (
             not for_capture
             and num_scheduled_spec_tokens > 0
             and (pcp_context is None or input_batch is pcp_context.global_batch)
@@ -641,6 +650,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         decoder_replay = getattr(self, "decoder_replay", None)
         return build_attn_metadata(
             attn_groups=build_groups,
+            tree_mask=tree_mask,
             num_reqs=num_reqs,
             num_actual_reqs=input_batch.num_reqs,
             num_tokens=num_tokens,

@@ -498,6 +498,7 @@ class AscendCommonAttentionMetadata(CommonAttentionMetadata):
     # into its per-group tensors. ``None`` when the step is not PCP-partitioned.
     pcp_context: "AscendPCPAttentionContext | None" = None
     pcp_cache_group_idx: int | None = None
+    tree_mask: torch.Tensor | None = None
 
     # Target verification and the initial draft pass both use index zero.
     draft_index: int = 0
