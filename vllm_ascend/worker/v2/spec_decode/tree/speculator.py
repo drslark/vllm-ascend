@@ -85,18 +85,20 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
             cudagraph_runtime_mode,
         )
         num_sample = num_reqs * self.num_speculative_steps
-        draft_hidden = hidden[self.sample_indices[:num_sample]]
-        candidate_ids, unary_logits = self.model.compute_candidates(
-            draft_hidden, top_k=self.candidate_size
+        draft_hidden = hidden[self.sample_indices[:num_sample]].view(
+            num_reqs, self.num_speculative_steps, -1
         )
-        lattice_shape = (num_reqs, self.num_speculative_steps, self.candidate_size)
         query_ids = self.input_buffers.input_ids[: num_reqs * self.num_query_per_req]
         root_token_ids = query_ids.view(num_reqs, self.num_query_per_req)[:, 0]
         self.tree_head.draft(
-            candidate_ids.view(lattice_shape),
-            unary_logits.view(lattice_shape),
-            draft_hidden.view(num_reqs, self.num_speculative_steps, -1),
+            draft_hidden,
+            draft_hidden,
             root_token_ids,
-            self.draft_tokens[:num_reqs],
+            self.seeds,
+            self.temperature,
+            self.sample_pos[:num_sample],
+            self.sample_idx_mapping[:num_sample],
+            self.use_fp64_gumbel,
             self._parents[:num_reqs],
+            self.draft_tokens[:num_reqs],
         )
