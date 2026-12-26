@@ -1654,8 +1654,8 @@ class NPUModelRunner(GPUModelRunner):
         # Commit after async output staging and before the request counters advance.
         # TODO(vllm-project/vllm#71940): Delete this hook when sample_tokens calls
         # commit_spec_tree(input_batch, num_sampled) directly to avoid committing twice.
-        if self.spec_tree is not None:
-            self.speculator.commit_spec_tree(idx_mapping, query_start_loc, self.rejection_sampler.path, num_sampled)
+        if self.spec_tree is not None and getattr(self.model_state, "_tree_batch", None) is not None:
+            self.speculator.commit_spec_tree(self.model_state._tree_batch, num_sampled)
         if (
             self.use_pp
             and not self.is_last_pp_rank

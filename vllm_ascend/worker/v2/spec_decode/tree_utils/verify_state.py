@@ -17,6 +17,7 @@ class AscendTreeVerifyMixin:
         )
         self.kv_commit = None
         self.draft_names = set()
+        self._tree_batch = None
         for layer in self.vllm_config.compilation_config.static_forward_context.values():
             if isinstance(layer, MambaBase):
                 layer.tree_state = self.tree
@@ -30,6 +31,7 @@ class AscendTreeVerifyMixin:
         if capture or batch.is_dummy:
             counts[counts != self.tree.slots - 1] = -1
         else:
+            self._tree_batch = batch if batch.num_draft_tokens else None
             counts[: batch.num_reqs][prefill] = -1
             # Root-only batches bypass rejection sampling and have no KV rows to move.
             self.tree.slot_mappings = slots if batch.num_draft_tokens else None
@@ -38,13 +40,23 @@ class AscendTreeVerifyMixin:
         self.tree.prepare_step(batch, counts, num_tokens)
         return torch.from_numpy(counts)
 
-    def commit_tree_step(self, idx_mapping, query_start_loc, path, num_sampled):
+    def bind_tree_parents(self, parents):
+        self.spec_tree_parents = parents
+
+    def commit_tree_step(self, input_batch, num_sampled):
+        idx_mapping = input_batch.idx_mapping
+        query_start_loc = input_batch.query_start_loc
+        path = input_batch.spec_tree_path
+        if path is None:
+            return
         slots = self.tree.slot_mappings
         if slots is None:
             # The sampler path still belongs to the previous batch. Convolution
             # has already shifted the history and written the root in place.
             self.tree.history[idx_mapping] = self.tree.initial
+            self._tree_batch = None
             return
         path = path[: idx_mapping.shape[0]]
         self.kv_commit.commit(query_start_loc, path, slots)
         AscendMambaCommit.commit(self.tree, idx_mapping, path, num_sampled)
+        self._tree_batch = None

@@ -48,6 +48,12 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
         super().load_model(target_model)
         self.tree_builder = DFlash2MegaTreeBuilder(self.model)
 
+    def set_attn(self, model_state, *args: Any, **kwargs: Any) -> None:
+        super().set_attn(model_state, *args, **kwargs)
+        self.model_state = model_state
+        if hasattr(model_state, "bind_tree_parents"):
+            model_state.bind_tree_parents(self.spec_tree_parents)
+
     def propose(self, input_batch: InputBatch, *args: Any, **kwargs: Any) -> torch.Tensor:
         tokens = super().propose(input_batch, *args, **kwargs)
         # Keep this adapter positional-compatible with the pinned vLLM call.
@@ -59,8 +65,8 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
             self.spec_tree_parents[input_batch.idx_mapping] = self._parents[: input_batch.num_reqs]
         return tokens
 
-    def commit_spec_tree(self, idx_mapping, query_start_loc, path, num_sampled):
-        self.model_state.commit_tree_step(idx_mapping, query_start_loc, path, num_sampled)
+    def commit_spec_tree(self, input_batch: InputBatch, num_sampled: torch.Tensor) -> None:
+        self.model_state.commit_tree_step(input_batch, num_sampled)
 
     def _generate_draft(
         self,
