@@ -11,11 +11,11 @@ from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 
 from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
-from vllm_ascend.worker.v2.spec_decode.tree.builder import DFlash2MegaTreeBuilder
+from vllm_ascend.worker.v2.spec_decode.tree.head import MegaTreeHead
 
 
 class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
-    """DFlash2 with only the MegaTree-specific builder and state hooks."""
+    """DFlash2 with the MegaTree head and vLLM tree state hooks."""
 
     _speculator_name = "DFlash2Tree"
 
@@ -46,7 +46,7 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
 
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
-        self.tree_builder = DFlash2MegaTreeBuilder(self.model)
+        self.tree_head = MegaTreeHead(self.model)
 
     def set_attn(self, model_state, *args: Any, **kwargs: Any) -> None:
         super().set_attn(model_state, *args, **kwargs)
@@ -92,7 +92,7 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
         lattice_shape = (num_reqs, self.num_speculative_steps, self.candidate_size)
         query_ids = self.input_buffers.input_ids[: num_reqs * self.num_query_per_req]
         root_token_ids = query_ids.view(num_reqs, self.num_query_per_req)[:, 0]
-        self.tree_builder.build(
+        self.tree_head.draft(
             candidate_ids.view(lattice_shape),
             unary_logits.view(lattice_shape),
             draft_hidden.view(num_reqs, self.num_speculative_steps, -1),
