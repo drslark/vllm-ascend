@@ -109,10 +109,6 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
         is_profile: bool = False,
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
-        if not dummy_run and getattr(input_batch, "spec_tree_path", None) is not None:
-            from vllm_ascend.worker.v2.spec_decode.tree_utils.commit import compact_draft_inputs
-
-            compact_draft_inputs(input_batch, last_hidden_states, aux_hidden_states)
         tokens = super().propose(
             input_batch,
             attn_metadata,
@@ -130,7 +126,7 @@ class AscendDFlash2TreeSpeculator(AscendDFlashSpeculator):
             skip_attn_for_dummy_run,
             mm_inputs,
             is_profile=is_profile,
-            num_speculative_tokens=self.num_speculative_steps if num_speculative_tokens else num_speculative_tokens,
+            num_speculative_tokens=num_speculative_tokens,
         )
         if not dummy_run and num_speculative_tokens != 0:
             self.spec_tree_parents[input_batch.idx_mapping] = self._parents[: input_batch.num_reqs]
