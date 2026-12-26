@@ -71,12 +71,8 @@ def _prepare_step_kernel(
     columns,
     windows,
     prefix,
-    mask,
-    mask_width,
     slots: tl.constexpr,
     width: tl.constexpr,
-    write_mask: tl.constexpr,
-    block: tl.constexpr,
 ):
     """One program per query. Negative packed row denotes a causal prefill."""
     row = tl.program_id(0)
@@ -106,18 +102,6 @@ def _prepare_step_kernel(
                 tl.where(ancestor >= 0, offset + ancestor, ancestor),
             )
             ancestor = tl.where(ancestor >= 0, tl.load(source + tl.maximum(ancestor, 0)), ancestor - 1)
-    if write_mask:
-        out = mask + (start + node).to(tl.int64) * mask_width
-        for chunk in tl.range(0, tl.cdiv(mask_width, block)):
-            k = chunk * block + tl.arange(0, block)
-            # Linear rows use a causal mask. For tree rows enable only the root path.
-            blocked = k > past + tl.where(group < 0, node, 0)
-            tl.store(out + k, blocked.to(tl.int8), k < mask_width)
-        if group >= 0:
-            cur = node
-            while cur > 0:
-                tl.store(out + past + cur, 0, mask=(past + cur >= 0) & (past + cur < mask_width))
-                cur = tl.load(source + cur)
 
 
 def packed_rows(counts):
@@ -136,31 +120,18 @@ class AscendTreeState:
         width = config.model_config.hf_text_config.linear_conv_kernel_dim
         self.width = width
         cap = min(scheduler.max_num_batched_tokens, n * slots)
-        stride = (config.model_config.max_model_len + 127) // 128 * 128
-        self.mask = torch.empty((cap, stride), dtype=torch.int8, device=device)
         self.columns = torch.zeros((n, slots), dtype=torch.int32, device=device)
         self.windows = torch.zeros((cap, width), dtype=torch.int32, device=device)
         self.prefix = torch.zeros((n, width - 1), dtype=torch.int32, device=device)
         self.history = torch.arange(width - 1, dtype=torch.int32, device=device).repeat(n, 1)
         self.initial = self.history[0].clone()
-        self.active_mask = None
 
     def prepare_step(self, batch, counts, num_tokens):
         n = batch.num_reqs
-        self.active_mask = None
         counts = counts[:n]
         if not n or not np.any(counts >= 0):
             return
         packed = torch.from_numpy(packed_rows(counts)).to(self.columns.device, non_blocking=True)
-        masked = np.any(counts > 0)
-        mask = self.mask
-        if masked and num_tokens > mask.shape[0]:
-            # Mixed prefill can exceed the largest uniform decode graph.
-            limit = (int(batch.seq_lens_np.max()) + 127) // 128 * 128
-            mask = mask.new_empty((num_tokens, min(limit, mask.shape[1])))
-        if masked:
-            self.active_mask = mask[:num_tokens]
-            self.active_mask[int(batch.query_start_loc_np[n]) :].fill_(1)
         _prepare_step_kernel[(n, int(np.diff(batch.query_start_loc_np[: n + 1]).max()))](
             batch.spec_tree_parents,
             batch.idx_mapping,
@@ -171,10 +142,6 @@ class AscendTreeState:
             self.columns,
             self.windows,
             self.prefix,
-            mask,
-            mask.shape[1],
             self.slots,
             self.width,
-            bool(masked),
-            256,
         )

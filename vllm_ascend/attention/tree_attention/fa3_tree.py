@@ -29,6 +29,29 @@ from vllm_ascend.attention.flash_attention_v3 import (
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 
 
+def build_tree_visibility_mask(input_batch, num_tokens: int) -> torch.Tensor | None:
+    """Build the FA3-only visibility mask from the common parents table."""
+    parents = getattr(input_batch, "spec_tree_parents", None)
+    if parents is None or not input_batch.num_draft_tokens:
+        return None
+    width = int(input_batch.seq_lens[: input_batch.num_reqs].max().item())
+    mask = torch.ones((num_tokens, width), dtype=torch.int8, device=parents.device)
+    for req in range(input_batch.num_reqs):
+        start = int(input_batch.query_start_loc[req].item())
+        end = int(input_batch.query_start_loc[req + 1].item())
+        size = end - start
+        past = int(input_batch.seq_lens[req].item()) - size
+        for node in range(size):
+            limit = min(width, past + node + 1)
+            mask[start + node, :limit] = 0
+            parent = node
+            while parent > 0:
+                parent = int(parents[req, parent].item())
+                if 0 <= past + parent < width:
+                    mask[start + node, past + parent] = 0
+    return mask
+
+
 def _is_draft_loader() -> bool:
     """The loader tag distinguishes draft attention from target verification."""
     from vllm.compilation import backends
