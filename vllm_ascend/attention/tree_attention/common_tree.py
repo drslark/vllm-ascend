@@ -54,8 +54,14 @@ class TreeSpecConfig:
         target = vllm_config.model_config
         if "Qwen3_5ForConditionalGeneration" not in target.architectures or target.dtype != torch.bfloat16:
             raise ValueError("MegaTree requires a BF16 Qwen3.x hybrid target")
-        if spec.num_speculative_tokens != 15:
-            raise ValueError("MegaTree requires num_speculative_tokens=15")
+        # ``budget`` is the maximum number of nodes in the verification tree,
+        # while ``num_speculative_tokens`` controls the draft model's sequential
+        # depth.  They are independent knobs.  Keep the depth configurable and
+        # only reject a draft depth that cannot fit in the configured tree.
+        if self.budget is not None and spec.num_speculative_tokens > self.budget:
+            raise ValueError(
+                "MegaTree requires num_speculative_tokens <= tree_spec_config.budget"
+            )
         if (
             spec.enable_adaptive_verification
             or spec.uses_dynamic_speculative_decoding()
