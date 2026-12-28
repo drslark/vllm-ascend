@@ -258,7 +258,10 @@ def test_tree_fa3_capture_reuses_mask_across_steps_on_npu():
     class Common:
         num_input_tokens: int
         max_query_len: int
-        tree_mask: torch.Tensor | None = None
+        spec_tree_parents: torch.Tensor | None = None
+        query_start_loc_cpu: torch.Tensor | None = None
+        seq_lens_cpu_upper_bound: torch.Tensor | None = None
+        seq_lens: torch.Tensor | None = None
         causal: bool = True
 
         def replace(self, **kwargs):
@@ -287,15 +290,19 @@ def test_tree_fa3_capture_reuses_mask_across_steps_on_npu():
         captured = builder.build_for_cudagraph_capture(Common(32, 16))
         assert not captured.causal
         view = captured.fa3_tree_mask
+        parents = torch.arange(-1, 15, device=builder.device).view(1, -1)
         for width in (24, 50):
-            mask = torch.randint(2, (16, width), dtype=torch.int8, device=builder.device)
-            replay = builder.build(0, Common(16, 16, mask))
+            lengths = torch.tensor([width])
+            common = Common(32, 16, parents, torch.tensor([0, 16, 32]), lengths, lengths.to(builder.device))
+            replay = builder.build(0, common)
             assert not replay.causal
             assert replay.fa3_tree_mask.data_ptr() == view.data_ptr()
-            assert torch.equal(view[:16, :width], mask)
-        mixed = torch.ones((40, 60), dtype=torch.int8, device=builder.device)
-        assert builder.build(0, Common(40, 24, mixed)).fa3_tree_mask.data_ptr() == mixed.data_ptr()
-        assert builder.build(0, Common(16, 16, mask)).fa3_tree_mask.data_ptr() == view.data_ptr()
+            assert torch.equal(view[:16, :width].cpu(), torch.ones(16, width, dtype=torch.int8).triu(width - 15))
+            assert view[16:, :width].all()
+        lengths = torch.tensor([60, 50])
+        mixed = Common(40, 24, parents.repeat(2, 1), torch.tensor([0, 24, 40]), lengths, lengths.to(builder.device))
+        assert builder.build(0, mixed).fa3_tree_mask.data_ptr() != view.data_ptr()
+        assert builder.build(0, common).fa3_tree_mask.data_ptr() == view.data_ptr()
 
 
 def test_verify_mixed_tree_on_npu():
@@ -333,9 +340,14 @@ def test_verify_mixed_tree_on_npu():
     assert batch.positions[34:].tolist() == [3, 4, 4, 5, 5, 8]
     from vllm_ascend.attention.tree_attention.fa3_tree import build_tree_visibility_mask
 
-    batch.seq_lens_cpu_upper_bound = torch.tensor([35, 8, 9])
-    batch.cu_num_logits_np = np.array([0, 1, 6, 7])
-    mask = build_tree_visibility_mask(batch, 40)
+    common = SimpleNamespace(
+        num_input_tokens=40,
+        spec_tree_parents=batch.spec_tree_parents,
+        query_start_loc_cpu=torch.from_numpy(batch.query_start_loc_np),
+        seq_lens_cpu_upper_bound=torch.tensor([35, 8, 9]),
+        seq_lens=batch.seq_lens,
+    )
+    mask = build_tree_visibility_mask(common)
     assert mask[33, :35].tolist() == [0] * 34 + [1]
     assert mask[38, :8].tolist() == [0, 0, 0, 0, 1, 0, 1, 0]
     assert mask[39, :10].tolist() == [0] * 9 + [1]

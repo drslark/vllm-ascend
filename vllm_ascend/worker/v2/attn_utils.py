@@ -267,7 +267,7 @@ def build_attn_metadata(
     pcp_context: "AscendPCPAttentionContext | None" = None,
     model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     for_cudagraph_capture: bool = False,
-    tree_mask: torch.Tensor | None = None,
+    spec_tree_parents: torch.Tensor | None = None,
     causal: bool | Mapping[int, bool] = True,
     full_graph_mode: bool = False,
     req_ids_tensor: torch.Tensor | None = None,
@@ -435,7 +435,7 @@ def build_attn_metadata(
             dcp_local_seq_lens=dcp_local_seq_lens,
             dcp_local_seq_lens_cpu=dcp_local_seq_lens_cpu,
             pcp_context=pcp_context,
-            tree_mask=tree_mask,
+            spec_tree_parents=spec_tree_parents,
             pcp_cache_group_idx=i if pcp_context is not None else None,
             **common_attn_metadata_extra_kwargs,
         )

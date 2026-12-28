@@ -30,20 +30,22 @@ from vllm_ascend.attention.tree_attention.common_tree import max_decode_width
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 
 
-def build_tree_visibility_mask(input_batch, num_tokens: int) -> torch.Tensor | None:
-    """Build the FA3-only visibility mask from the common parents table."""
-    parents = getattr(input_batch, "spec_tree_parents", None)
-    if parents is None or not input_batch.num_draft_tokens:
-        return None
-    width = int(input_batch.seq_lens_cpu_upper_bound[: input_batch.num_reqs].max())
-    mask = torch.ones((num_tokens, width), dtype=torch.int8, device=parents.device)
+def build_tree_visibility_mask(common: AscendCommonAttentionMetadata) -> torch.Tensor:
+    """Expand the active parent rows into FA3's blocked mask, leaving padding blocked."""
+    parents = common.spec_tree_parents
+    assert parents is not None
+    num_reqs, slots = parents.shape
+    width = int(common.seq_lens_cpu_upper_bound[:num_reqs].max())
+    mask = torch.ones((common.num_input_tokens, width), dtype=torch.int8, device=parents.device)
     keys = torch.arange(width, device=parents.device)
-    for req in range(input_batch.num_reqs):
-        start, end = input_batch.query_start_loc_np[req : req + 2]
-        size = int(end - start)
-        past = input_batch.seq_lens[req] - size
+    offsets = common.query_start_loc_cpu.tolist()
+    for req in range(num_reqs):
+        start, end = offsets[req : req + 2]
+        size = end - start
+        past = common.seq_lens[req] - size
         nodes = torch.arange(size, device=parents.device)
-        if input_batch.cu_num_logits_np[req + 1] - input_batch.cu_num_logits_np[req] <= 1:
+        # Non-draft rows have chain parents. Long prefills extend beyond the table.
+        if size > slots or size == 1:
             mask[start:end] = keys > past + nodes[:, None]
             continue
 
@@ -242,17 +244,19 @@ class AscendTreeVerifyFA3AttentionMetadataBuilder(AscendFlashAttentionMetadataBu
         if common_attn_metadata.max_query_len == self.capture_query_len:
             if self._verify_mask is None:
                 self._verify_mask = torch.ones(self._mask_shape, dtype=torch.int8, device=self.device)
-            common_attn_metadata = common_attn_metadata.replace(tree_mask=self._verify_mask)
+            metadata = super().build_for_cudagraph_capture(common_attn_metadata.replace(causal=False))
+            metadata.fa3_tree_mask = self._verify_mask[: metadata.num_input_tokens]
+            return metadata
         return super().build_for_cudagraph_capture(common_attn_metadata)
 
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
-        mask = common_attn_metadata.tree_mask
-        if mask is None:
+        if common_attn_metadata.spec_tree_parents is None:
             return super().build(common_prefix_len, common_attn_metadata, fast_build)
+        mask = build_tree_visibility_mask(common_attn_metadata)
         metadata = super().build(common_prefix_len, common_attn_metadata.replace(causal=False), fast_build)
         # Mixed eager prefills may exceed the decode capacity. Keep their
         # temporary mask separate from the storage retained by the graph.
-        if self._verify_mask is not None and mask is not self._verify_mask and mask.size(0) <= self._mask_shape[0]:
+        if self._verify_mask is not None and mask.size(0) <= self._mask_shape[0]:
             self._verify_mask[: mask.size(0), : mask.size(1)].copy_(mask)
             mask = self._verify_mask
         metadata.fa3_tree_mask = mask[: metadata.num_input_tokens]
