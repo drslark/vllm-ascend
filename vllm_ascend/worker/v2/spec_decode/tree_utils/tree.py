@@ -65,7 +65,6 @@ def _prepare_step_kernel(
     parents,
     mapping,
     qsl,
-    lengths,
     packed,
     history,
     columns,
@@ -81,7 +80,6 @@ def _prepare_step_kernel(
     size = tl.load(qsl + row + 1) - start
     if node >= size:
         return
-    past = tl.load(lengths + row) - size
     group = tl.load(packed + row * 2)
     offset = tl.load(packed + row * 2 + 1)
     source = parents + row * slots
@@ -117,6 +115,8 @@ class AscendTreeState:
         scheduler = config.scheduler_config
         n = scheduler.max_num_seqs
         self.slots = slots
+        self.path: torch.Tensor | None = None
+        self.slot_mappings: torch.Tensor | None = None
         width = config.model_config.hf_text_config.linear_conv_kernel_dim
         self.width = width
         cap = min(scheduler.max_num_batched_tokens, n * slots)
@@ -126,7 +126,10 @@ class AscendTreeState:
         self.history = torch.arange(width - 1, dtype=torch.int32, device=device).repeat(n, 1)
         self.initial = self.history[0].clone()
 
-    def prepare_step(self, batch, counts, num_tokens):
+    def prepare_step(self, batch, counts, slot_mappings):
+        # Only history is indexed by request. The sampler lends its path for one step.
+        self.path = None
+        self.slot_mappings = slot_mappings
         n = batch.num_reqs
         counts = counts[:n]
         if not n or not np.any(counts >= 0):
@@ -136,7 +139,6 @@ class AscendTreeState:
             batch.spec_tree_parents,
             batch.idx_mapping,
             batch.query_start_loc,
-            batch.seq_lens,
             packed,
             self.history,
             self.columns,

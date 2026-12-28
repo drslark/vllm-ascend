@@ -417,7 +417,6 @@ class NPUModelRunner(GPUModelRunner):
             from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
 
             self.spec_tree = AscendSpecTreeInputs(self.speculator.spec_tree_parents, self.input_buffers)
-            self.model_state.draft_names = self.speculator.draft_attn_layer_names
             self.rejection_sampler = TreeRejectionSampler(
                 self.sampler, self.max_num_reqs, self.spec_tree.parents.shape[1], self.device
             )

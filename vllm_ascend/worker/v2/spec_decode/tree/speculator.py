@@ -70,8 +70,9 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
         num_speculative_tokens: int | None = None,
     ) -> torch.Tensor:
         # DFlash consumes a contiguous context prefix, even for a non-linear accepted path.
-        if input_batch.spec_tree_path is not None:
-            compact_draft_inputs(input_batch, last_hidden_states, aux_hidden_states)
+        path = None if dummy_run else self.model_state.tree.path
+        if path is not None:
+            compact_draft_inputs(input_batch, path, last_hidden_states, aux_hidden_states)
         tokens = super().propose(
             input_batch,
             attn_metadata,

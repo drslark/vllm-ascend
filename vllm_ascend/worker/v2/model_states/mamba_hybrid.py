@@ -562,7 +562,7 @@ class AscendMambaHybridModelState(MambaHybridModelState, AscendModelState):
         parents = getattr(input_batch, "spec_tree_parents", None)
         if parents is not None:
             num_decode_draft_tokens_cpu = self.record_tree_step(
-                input_batch, is_prefilling_np, num_reqs, num_tokens, for_capture, slot_mappings, kv_cache_config
+                input_batch, is_prefilling_np, num_reqs, for_capture, slot_mappings
             )
             num_accepted_tokens = self.num_accepted_tokens_gpu.new_ones(num_reqs)
         elif (

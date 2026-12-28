@@ -93,7 +93,8 @@ def test_history_tracks_nodes_not_accepted_length():
     )
     idx_mapping = torch.tensor([2, 0, 1])
     path = torch.tensor([[0, 2, 5], [-1, -1, -1], [0, 4, -1]])
-    AscendMambaCommit.commit(tree, idx_mapping, path, torch.tensor([3, 0, 2]))
+    tree.path = path
+    AscendMambaCommit(tree).commit(SimpleNamespace(idx_mapping=idx_mapping), torch.tensor([3, 0, 2]))
     assert tree.history.tolist() == [[0, 1, 2], [1, 2, 6], [2, 4, 7]]
 
 
@@ -123,6 +124,79 @@ def test_sample_commits_current_tree_batch_once():
     speculator.commit_spec_tree.assert_called_once()
 
 
+def test_tree_commit_shares_sampler_path_until_next_step():
+    from unittest.mock import Mock, patch
+
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.model_executor.layers.mamba.abstract import MambaBase
+
+    from vllm_ascend.worker.v2.spec_decode.tree_utils.verify_state import AscendTreeVerifyMixin
+
+    layer = Mock(spec=MambaBase)
+
+    attention = Mock(spec=Attention)
+    draft = Mock(spec=Attention)
+    attention.kv_cache = torch.zeros(3, 4, 8)
+
+    class Base:
+        def initialize_kv_cache(self, kv_cache_config, block_tables):
+            pass
+
+    class State(AscendTreeVerifyMixin, Base):
+        model = SimpleNamespace(modules=lambda: [layer, attention])
+        num_accepted_tokens_gpu = torch.zeros(2)
+        vllm_config = SimpleNamespace(
+            num_speculative_tokens=3,
+            scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(linear_conv_kernel_dim=4)),
+            compilation_config=SimpleNamespace(static_forward_context={"gdn": layer, "kv": attention, "draft": draft}),
+        )
+
+    state = State()
+    (kv, kv_names), (mamba, mamba_names) = state._tree_commits
+    assert kv_names == ["kv"] and mamba_names == ["gdn"]
+    assert layer.tree_state is state.tree is kv.tree is mamba.tree
+    group = SimpleNamespace(layer_names=["kv", "draft"], kv_cache_spec=SimpleNamespace())
+    state.initialize_kv_cache(SimpleNamespace(kv_cache_groups=[group]), None)
+    assert list(kv.layers) == [attention.kv_cache.data_ptr()]
+    batch = SimpleNamespace(
+        num_reqs=1,
+        is_dummy=False,
+        num_draft_tokens=3,
+        idx_mapping=torch.tensor([1]),
+        query_start_loc=torch.tensor([0, 4]),
+        query_start_loc_np=np.array([0, 4]),
+        seq_lens=torch.tensor([4]),
+        spec_tree_parents=torch.tensor([[-1, 0, 0, 2]]),
+        spec_tree_path=torch.tensor([[0, 2, 3, -1]]),
+    )
+    slots = torch.arange(4)[None]
+    with patch("vllm_ascend.worker.v2.spec_decode.tree_utils.tree._prepare_step_kernel"):
+        state.record_tree_step(batch, np.array([False]), 1, False, slots)
+    assert state.tree.slot_mappings is slots
+    with patch("vllm_ascend.worker.v2.spec_decode.tree_utils.commit._commit_rows") as move:
+
+        def check_before_mamba(*args):
+            assert state.tree.history[1].tolist() == [0, 1, 2]
+            assert args[3] is batch.spec_tree_path
+
+        move.__getitem__.return_value.side_effect = check_before_mamba
+        state.commit_tree_step(batch, torch.tensor([3]))
+        move.__getitem__.return_value.assert_called_once()
+    assert state.tree.path is batch.spec_tree_path
+    assert state.tree.history.tolist() == [[0, 1, 2], [2, 4, 5]]
+
+    batch.num_draft_tokens = 0
+    batch.spec_tree_path = None
+    state.record_tree_step(batch, np.array([True]), 1, False, slots)
+    assert state.tree.path is None
+    assert state.tree.slot_mappings is None
+    assert state.tree.history[1].tolist() == [2, 4, 5]
+
+    State.model = SimpleNamespace(modules=lambda: [layer])
+    assert [names for _, names in State()._tree_commits] == [["gdn"]]
+
+
 def test_root_only_commit_ignores_previous_path():
     from vllm_ascend.worker.v2.spec_decode.tree_utils.verify_state import AscendTreeVerifyMixin
 
@@ -147,10 +221,9 @@ def test_draft_compaction_skips_siblings_and_preserves_long_prefill():
         num_tokens=40,
         num_reqs=2,
         query_start_loc=torch.tensor([0, 34, 40]),
-        spec_tree_path=torch.tensor([[0, -1, -1], [0, 2, 5]]),
         positions=torch.tensor([*range(34), 10, 11, 11, 12, 12, 12]),
     )
-    compact_draft_inputs(batch, hidden, [aux])
+    compact_draft_inputs(batch, torch.tensor([[0, -1, -1], [0, 2, 5]]), hidden, [aux])
     assert hidden[:37, 0].tolist() == [*range(34), 34, 36, 39]
     assert torch.equal(aux, hidden + 100)
     assert batch.positions.tolist()[:37] == [*range(34), 10, 11, 12]
@@ -172,8 +245,8 @@ def test_propose_compacts_before_dflash_and_publishes_new_parents():
         query_start_loc=torch.tensor([0, 4]),
         positions=torch.tensor([7, 8, 8, 9]),
         idx_mapping=torch.tensor([1]),
-        spec_tree_path=torch.tensor([[0, 2, 3, -1]]),
     )
+    spec.model_state = SimpleNamespace(tree=SimpleNamespace(path=torch.tensor([[0, 2, 3, -1]])))
 
     def propose(batch, metadata, slots, hidden, aux, *args, **kwargs):
         assert hidden[:3].tolist() == [0, 2, 3]
@@ -197,7 +270,8 @@ def test_conv_history_fits_standard_dflash_state():
         prefix = cache[tree.history[0].long()]
         cache[:2] = prefix[1:]
         cache[2:] = inputs
-        AscendMambaCommit.commit(tree, idx_mapping, torch.tensor([path]), torch.tensor([len(path)]))
+        tree.path = torch.tensor([path])
+        AscendMambaCommit(tree).commit(SimpleNamespace(idx_mapping=idx_mapping), torch.tensor([len(path)]))
         expected = torch.cat((expected, inputs[path]))[-3:]
         assert torch.equal(cache[tree.history[0].long()], expected)
 
@@ -357,7 +431,7 @@ def test_verify_mixed_tree_on_npu():
         cu_num_logits=device([0, 1, 6, 7]),
     )
     inputs.apply(batch, False)
-    tree.prepare_step(batch, np.array([-1, 4, 0]), 40)
+    tree.prepare_step(batch, np.array([-1, 4, 0]), None)
     assert batch.positions[34:].tolist() == [3, 4, 4, 5, 5, 8]
     from vllm_ascend.attention.tree_attention.fa3_tree import build_tree_visibility_mask
 

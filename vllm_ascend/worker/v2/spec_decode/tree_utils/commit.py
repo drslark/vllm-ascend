@@ -7,6 +7,8 @@ from vllm.v1.kv_cache_interface import MambaSpec
 
 from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layout
 
+from .tree import AscendTreeState
+
 
 def _group_is_linear_token_cache(group) -> bool:
     """Only ordinary token caches participate in slot relocation."""
@@ -64,25 +66,30 @@ def _commit_rows(
 
 
 class AscendKeyValueCommit:
-    def __init__(self, config, kv_config, draft_names):
-        ctx = config.compilation_config.static_forward_context
+    def __init__(self, tree: AscendTreeState):
+        self.tree = tree
         self.layers = {}
+
+    def bind_kv_caches(self, kv_config, caches):
+        self.layers.clear()
         for i, group in enumerate(kv_config.kv_cache_groups):
             if _group_is_linear_token_cache(group):
                 for name in group.layer_names:
-                    if name in draft_names:
+                    if name not in caches:
                         continue
-                    for cache in iter_unique_kv_cache_tensors(ctx[name].kv_cache):
+                    for cache in iter_unique_kv_cache_tensors(caches[name]):
                         if not cache[0, 0].is_contiguous() or cache.stride(1) != cache[0, 0].numel():
                             raise ValueError("MegaTree needs contiguous FA3 cache rows")
                         self.layers[cache.data_ptr()] = (i, cache)
 
-    def commit(self, query_start_loc, path, slots):
+    def commit(self, batch, num_sampled):
+        path = self.tree.path
+        slots = self.tree.slot_mappings
         for group, cache in self.layers.values():
             _commit_rows[(path.shape[0], triton.cdiv(cache.stride(1), 256))](
                 cache,
                 slots[group],
-                query_start_loc,
+                batch.query_start_loc,
                 path,
                 cache.stride(0),
                 cache.shape[1],
@@ -93,22 +100,26 @@ class AscendKeyValueCommit:
 
 
 class AscendMambaCommit:
-    @staticmethod
-    def commit(tree, idx_mapping, path, counts):
+    def __init__(self, tree: AscendTreeState):
+        self.tree = tree
+
+    def commit(self, batch, num_sampled):
+        idx_mapping = batch.idx_mapping
+        tree = self.tree
+        path = tree.path
         n = idx_mapping.shape[0]
         taps = tree.width - 1
-        depth = counts[:n, None] - taps + tree.initial
+        depth = num_sampled[:n, None] - taps + tree.initial
         nodes = path.gather(1, depth.clamp_min(0).long())
         # The root follows the width-2 surviving prefix columns.
         history = taps - 1 + torch.where(depth >= 0, nodes, depth)
         # Prefill and root-only rows have no accepted draft nodes. Both use
         # the leading history columns, including unsampled chunked prefill.
-        tree.history[idx_mapping] = torch.where(counts[:n, None] <= 1, tree.initial, history).int()
+        tree.history[idx_mapping] = torch.where(num_sampled[:n, None] <= 1, tree.initial, history).int()
 
 
-def compact_draft_inputs(batch, hidden, aux):
+def compact_draft_inputs(batch, path, hidden, aux):
     """Gather accepted target rows in path order, leaving prefill untouched."""
-    path = batch.spec_tree_path
     tokens = torch.arange(batch.num_tokens, device=path.device)
     starts = batch.query_start_loc[: batch.num_reqs + 1]
     rows = torch.bucketize(tokens, starts[1:].long(), right=True)

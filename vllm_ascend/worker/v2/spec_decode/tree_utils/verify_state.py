@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Shared preparation for FA3 and recurrent verification."""
+"""Bind recurrent verification and both cache commits to one target tree."""
 
 import numpy as np
 import torch
+from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.mamba.abstract import MambaBase
 
 from .commit import AscendKeyValueCommit, AscendMambaCommit
@@ -15,41 +16,59 @@ class AscendTreeVerifyMixin:
         self.tree = AscendTreeState(
             self.vllm_config, self.num_accepted_tokens_gpu.device, self.vllm_config.num_speculative_tokens + 1
         )
-        self.kv_commit = None
-        self.draft_names: set[str]
-        for layer in self.vllm_config.compilation_config.static_forward_context.values():
+        # The static context also contains the drafter. Only visit target modules.
+        layers = self.vllm_config.compilation_config.static_forward_context
+        names = {id(layer): name for name, layer in layers.items()}
+        kv_layers = []
+        mamba_layers = []
+        for layer in self.model.modules():
+            if id(layer) not in names:
+                continue
             if isinstance(layer, MambaBase):
+                # GDN selects its backend before KV cache initialization.
                 layer.tree_state = self.tree
+                mamba_layers.append(names[id(layer)])
+            elif isinstance(layer, Attention):
+                kv_layers.append(names[id(layer)])
+        commits = (
+            (AscendKeyValueCommit(self.tree), kv_layers),
+            (AscendMambaCommit(self.tree), mamba_layers),
+        )
+        self._tree_commits = [(commit, names) for commit, names in commits if names]
+
+    def initialize_kv_cache(self, kv_cache_config, block_tables):
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        layers = self.vllm_config.compilation_config.static_forward_context
+        for commit, names in self._tree_commits:
+            # GDN commits shared history indices, not per-layer cache tensors.
+            if isinstance(commit, AscendKeyValueCommit):
+                commit.bind_kv_caches(kv_cache_config, {name: layers[name].kv_cache for name in names})
 
     def add_request(self, req_index, new_req_data):
         super().add_request(req_index, new_req_data)
         self.tree.history[req_index].copy_(self.tree.initial)
 
-    def record_tree_step(self, batch, prefill, num_reqs, num_tokens, capture, slots, kv_config):
+    def record_tree_step(self, batch, prefill, num_reqs, capture, slots):
         counts = np.diff(batch.query_start_loc_np[: num_reqs + 1]).astype(np.int32) - 1
+        slot_mappings = None
         if capture or batch.is_dummy:
             counts[counts != self.tree.slots - 1] = -1
         else:
             counts[: batch.num_reqs][prefill] = -1
             # Root-only batches bypass rejection sampling and have no KV rows to move.
-            self.tree.slot_mappings = slots if batch.num_draft_tokens else None
-            if self.kv_commit is None and batch.num_draft_tokens:
-                self.kv_commit = AscendKeyValueCommit(self.vllm_config, kv_config, self.draft_names)
-        self.tree.prepare_step(batch, counts, num_tokens)
+            slot_mappings = slots if batch.num_draft_tokens else None
+        self.tree.prepare_step(batch, counts, slot_mappings)
         return torch.from_numpy(counts)
 
     def commit_tree_step(self, input_batch, num_sampled):
         idx_mapping = input_batch.idx_mapping
-        query_start_loc = input_batch.query_start_loc
         path = input_batch.spec_tree_path
         if path is None:
             return
-        slots = self.tree.slot_mappings
-        if slots is None:
-            # The sampler path still belongs to the previous batch. Convolution
-            # has already shifted the history and written the root in place.
+        if self.tree.slot_mappings is None:
+            # Root-only convolution has already shifted history in place.
             self.tree.history[idx_mapping] = self.tree.initial
             return
-        path = path[: idx_mapping.shape[0]]
-        self.kv_commit.commit(query_start_loc, path, slots)
-        AscendMambaCommit.commit(self.tree, idx_mapping, path, num_sampled)
+        self.tree.path = path
+        for commit, _ in self._tree_commits:
+            commit.commit(input_batch, num_sampled)
