@@ -151,6 +151,7 @@ from vllm_ascend.worker.v2.model_states import get_runner_model_state_cls
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPManager
 from vllm_ascend.worker.v2.pp_transport import resolve_spec_pp_support
 from vllm_ascend.worker.v2.spec_decode import can_reuse_speculator, init_speculator
+from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs
 from vllm_ascend.worker.v2.utils import (
     AscendV2KVBlockZeroer,
     MXFPVScaleBlockZeroer,
@@ -192,6 +193,11 @@ class NPUModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
+        # MegaTree can verify more nodes than DFlash2 predicts positions.
+        # TODO(vllm-project/vllm): [PATCH] Keep both widths until GPUModelRunner supports a distinct tree budget.
+        draft_config = vllm_config
+        if self.ascend_config.tree_spec_config is not None:
+            vllm_config = self.ascend_config.tree_spec_config.target_config(draft_config)
         state_cls = get_runner_model_state_cls(vllm_config)
         self.sparse_kv_offload_manager = None
         self.kvpp = KVPPRuntime()
@@ -213,11 +219,14 @@ class NPUModelRunner(GPUModelRunner):
             # which torch_npu rejects during capture.
             if self.model_config.enforce_eager and offload_config.offload_backend == "prefetch":
                 set_offloader(create_offloader(offload_config))
-        # Main creates pp_broadcast through GroupCoordinator, which already
-        # applies Ascend HCCL options and owns the group's lifetime.
-        if self.use_pp and vllm_version_is("0.35.0"):
+        # v0.36.0 builds pp_broadcast through a raw sibling process group in
+        # vllm/v1/worker/gpu/pp_utils.py, which bypasses the Ascend
+        # GroupCoordinator patch that applies the HCCL options on main. Recreate
+        # that group with the Ascend options and rebind the handler's broadcasts.
+        if self.use_pp and vllm_version_is("0.36.0"):
             assert self.pp_handler is not None
-            old_broadcast_group = self.pp_handler.broadcast_group  # type: ignore[attr-defined]
+            broadcasts = self.pp_handler.broadcasts  # type: ignore[attr-defined]
+            old_broadcast_group = next(iter(broadcasts.values())).group  # type: ignore[attr-defined]
             if torch.distributed.get_backend(old_broadcast_group) == "hccl":
                 broadcast_group, _ = torch.distributed.new_subgroups_by_enumeration(
                     get_pp_group().group_ranks,
@@ -227,7 +236,8 @@ class NPUModelRunner(GPUModelRunner):
                     group_desc="pp_broadcast",
                 )
                 assert broadcast_group is not None
-                self.pp_handler.broadcast_group = broadcast_group  # type: ignore[attr-defined]
+                for broadcast in broadcasts.values():
+                    broadcast.group = broadcast_group  # type: ignore[attr-defined]
                 torch.distributed.destroy_process_group(old_broadcast_group)
         # These FIA models need post-rejection host counts on every PP stage.
         # TODO: Remove this extra PP sync when FIA and its metadata builders
@@ -274,12 +284,14 @@ class NPUModelRunner(GPUModelRunner):
         self.pd_dspark_aux_layer_ids: tuple[int, ...] = ()
         self._dspark_prefill_progress: dict[str, tuple[str, int]] = {}
 
+        # TODO(vllm-project/vllm#71940): [PATCH] Remove this field once GPUModelRunner owns spec_tree.
+        self.spec_tree: AscendSpecTreeInputs | None = None
         self.speculator: Any
         if self.speculator is not None:
             # vLLM already constructed the speculator with this request state.
-            if not can_reuse_speculator(self.vllm_config):
+            if not can_reuse_speculator(draft_config):
                 del self.speculator
-                self.speculator = init_speculator(self.vllm_config, self.device, self.req_states)
+                self.speculator = init_speculator(draft_config, self.device, self.req_states)
             # Share the update stream between the target and draft graph managers.
             self.speculator.update_stream = self.update_stream
         # AscendInputBuffers has extra `seq_lens_cpu` attribute.
@@ -303,9 +315,7 @@ class NPUModelRunner(GPUModelRunner):
         )
 
         # Ascend initializes MC2 before the upstream load_model sets decode_query_len.
-        verification_width = (
-            self.num_speculative_steps if vllm_version_is("0.35.0") else vllm_config.num_spec_tokens_for_verification
-        )
+        verification_width = vllm_config.num_spec_tokens_for_verification
         self.decode_query_len = verification_width + state_cls.num_new_sampled_tokens_per_step
         # Set _mc2_tokens_capacity and _reserved_mc2_mask for MoE communication optimization.
         # TODO: remove set_cos_and_sin (together with update_cos_sin) when mla can properly handle cos/sin internally
@@ -400,6 +410,15 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
+        # TODO(vllm-project/vllm#71940): [PATCH] Drop when vLLM installs NPU-compatible tree inputs and sampler.
+        # Non-tree speculators may also define spec_tree_parents with value None.
+        if getattr(self.speculator, "spec_tree_parents", None) is not None:
+            from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
+
+            self.spec_tree = AscendSpecTreeInputs(self.speculator.spec_tree_parents, self.input_buffers)
+            self.rejection_sampler = TreeRejectionSampler(
+                self.sampler, self.max_num_reqs, self.spec_tree.parents.shape[1], self.device
+            )
         if HAS_TILELANG:
             layers = [
                 layer
@@ -852,7 +871,8 @@ class NPUModelRunner(GPUModelRunner):
             scheduler_output.skip_drafts = False
         dp_coordination_context = skip_dp_coordination() if skip_dp_metadata_sync else nullcontext()
         profile_kwargs: dict[str, Any] = {"randomize_inputs": randomize_inputs}
-        if not vllm_version_is("0.35.0"):
+        # v0.36.0's execute_model has no `num_dummy_reqs` parameter.
+        if not vllm_version_is("0.36.0"):
             profile_kwargs["num_dummy_reqs"] = num_dummy_reqs
         forward_failed = True
         with dp_coordination_context:
@@ -1034,8 +1054,7 @@ class NPUModelRunner(GPUModelRunner):
             req_ids = batch_state.req_ids
             batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
             if (
-                not vllm_version_is("0.35.0")
-                and self.adaptive_verification is not None
+                self.adaptive_verification is not None
                 and batch_state.num_draft_tokens_np is not None
                 and batch_state.req_ids != req_ids
             ):
@@ -1191,10 +1210,7 @@ class NPUModelRunner(GPUModelRunner):
         if adaptive_verification_active:
             num_scheduled_draft_tokens = total_num_draft_tokens
             self._log_adaptive_verification_costs(adaptive_verification_manager, idx_mapping_np)
-            if vllm_version_is("0.35.0"):
-                reallocated = adaptive_verification_manager.reallocate_drafts(req_ids, idx_mapping)
-            else:
-                reallocated = adaptive_verification_manager.reallocate_drafts(idx_mapping)
+            reallocated = adaptive_verification_manager.reallocate_drafts(idx_mapping)
             cu_num_logits, query_start_loc, total_num_draft_tokens, num_admitted_draft_tokens = reallocated
             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
             logger.debug(
@@ -1352,9 +1368,6 @@ class NPUModelRunner(GPUModelRunner):
         if self.pcp_manager is not None:
             input_batch = self.pcp_manager.partition_batch(input_batch, batch_desc)
 
-        # For mla/sfa, update cos/sin. Here is for execute_model.
-        update_cos_sin(input_batch.positions)
-
         return input_batch
 
     def prepare_inputs(
@@ -1370,6 +1383,17 @@ class NPUModelRunner(GPUModelRunner):
             return super().prepare_inputs(scheduler_output, batch_req_state, batch_desc, num_active_loras)
         return self._prepare_inputs_impl(scheduler_output, batch_req_state, batch_desc)
 
+    def prepare_attn(self, input_batch):
+        # Siblings share a RoPE position but need distinct KV slots. Apply any
+        # tree position remapping first, then update RoPE exactly once from the
+        # final positions for both tree and non-tree batches.
+        result = super().prepare_attn(input_batch)
+        # TODO(vllm-project/vllm#71940): [PATCH] Drop apply once execute_model does it. Update RoPE after remapping.
+        if self.spec_tree is not None:
+            self.spec_tree.apply(input_batch, dummy_run=False)
+        update_cos_sin(input_batch.positions)
+        return result
+
     def _lmhead_tp_max_num_logits(self) -> int:
         """Logits row capacity every rank agrees on (config-derived:
         ``max_num_reqs * decode_query_len``); drift desyncs and hangs."""
@@ -1384,6 +1408,13 @@ class NPUModelRunner(GPUModelRunner):
         return pad_size
 
     def sample(self, hidden_states, input_batch, grammar_output):
+        result = self._sample_impl(hidden_states, input_batch, grammar_output)
+        # TODO(vllm-project/vllm#71940): [PATCH] Remove this wrapper when sample_tokens calls commit_spec_tree directly.
+        if self.spec_tree is not None:
+            self.speculator.commit_spec_tree(input_batch, result[1])
+        return result
+
+    def _sample_impl(self, hidden_states, input_batch, grammar_output):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
@@ -1428,8 +1459,8 @@ class NPUModelRunner(GPUModelRunner):
                 input_batch,
                 # Draft logits are needed for probabilistic rejection sampling.
                 self.speculator.draft_logits,
-                # Ascend rejects draft early exit during config validation.
-                **({} if vllm_version_is("0.35.0") else {"num_drafts": None}),
+                # v0.36.0's rejection sampler takes no `num_drafts` argument.
+                **({} if vllm_version_is("0.36.0") else {"num_drafts": None}),
             )
 
         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
@@ -1812,13 +1843,8 @@ class NPUModelRunner(GPUModelRunner):
         if not logger.isEnabledFor(logging.DEBUG):
             return
         scheduled, non_draft, budget = manager._batch_budget
-        if vllm_version_is("0.35.0"):
-            slots = np.array([manager.req_states.req_id_to_index[req_id] for req_id in scheduled])
-            capacities = np.array(list(scheduled.values()))
-            base_tokens = sum(non_draft.values())
-        else:
-            capacities = scheduled
-            base_tokens = int(non_draft.sum())
+        capacities = scheduled
+        base_tokens = int(non_draft.sum())
         confidence = manager._stale_confidences[manager._stale_idx].np[slots].astype(np.float64)
         num_reqs = len(capacities)
         valid = np.arange(manager.num_speculative_steps)[None, :] < capacities[:, None]
