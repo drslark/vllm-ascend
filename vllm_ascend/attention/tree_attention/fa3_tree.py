@@ -26,6 +26,7 @@ from vllm_ascend.attention.flash_attention_v3 import (
     AscendFlashAttentionMetadataBuilder,
     _get_window_size,
 )
+from vllm_ascend.attention.tree_attention.common_tree import max_decode_width
 from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
 
 
@@ -227,11 +228,33 @@ class AscendTreeDraftFA3AttentionImpl(AscendFlashAttentionImpl):
 class AscendTreeVerifyFA3AttentionMetadataBuilder(AscendFlashAttentionMetadataBuilder):
     """Build a final blocked mask only for target batches that verify a tree."""
 
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # Target FA3 verifies the root and the full tree, not just the draft query.
+        self.capture_query_len = max_decode_width(vllm_config)
+        rows = min(self.max_num_reqs * self.capture_query_len, vllm_config.scheduler_config.max_num_batched_tokens)
+        self._mask_shape = (rows, vllm_config.model_config.max_model_len)
+        self._verify_mask: torch.Tensor | None = None
+
+    def build_for_cudagraph_capture(self, common_attn_metadata):
+        # Dummy batches carry no drafts. Capture the masked FA3 call with a
+        # fixed address and KV stride shared by all verification buckets.
+        if common_attn_metadata.max_query_len == self.capture_query_len:
+            if self._verify_mask is None:
+                self._verify_mask = torch.ones(self._mask_shape, dtype=torch.int8, device=self.device)
+            common_attn_metadata = common_attn_metadata.replace(tree_mask=self._verify_mask)
+        return super().build_for_cudagraph_capture(common_attn_metadata)
+
     def build(self, common_prefix_len, common_attn_metadata, fast_build=False):
         mask = common_attn_metadata.tree_mask
         if mask is None:
             return super().build(common_prefix_len, common_attn_metadata, fast_build)
         metadata = super().build(common_prefix_len, common_attn_metadata.replace(causal=False), fast_build)
+        # Mixed eager prefills may exceed the decode capacity. Keep their
+        # temporary mask separate from the storage retained by the graph.
+        if self._verify_mask is not None and mask is not self._verify_mask and mask.size(0) <= self._mask_shape[0]:
+            self._verify_mask[: mask.size(0), : mask.size(1)].copy_(mask)
+            mask = self._verify_mask
         metadata.fa3_tree_mask = mask[: metadata.num_input_tokens]
         return metadata
 

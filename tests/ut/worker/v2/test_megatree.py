@@ -194,6 +194,84 @@ def test_tree_sampler_reuses_path_without_stale_nodes():
             assert batch.spec_tree_path[0, count:].tolist() == [-1] * (33 - count)
 
 
+def test_tree_graph_stages_context_once_before_replay():
+    from unittest.mock import Mock
+
+    from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
+
+    spec = object.__new__(AscendDFlash2TreeSpeculator)
+    spec.num_speculative_steps = 7
+    spec.max_num_tokens = 64
+    spec._num_rejected = None
+    spec._store_hidden_states = Mock()
+    spec._precompute_context_kv = Mock()
+    spec.supports_decode_metadata_update = True
+    spec._update_draft_decode_metadata = Mock()
+    hidden = torch.zeros(16, 2)
+    batch = SimpleNamespace(num_reqs=1, num_tokens=16)
+    spec._prepare_graph_replay(batch, 1, hidden, None, torch.tensor([10]), False)
+    spec._store_hidden_states.assert_called_once_with(16, hidden, None, 0)
+    spec._precompute_context_kv.assert_called_once_with(0, 16)
+    spec._prepare_graph_forward(1, {})
+    spec._update_draft_decode_metadata.assert_called_once_with({}, 1)
+    spec._precompute_context_kv.assert_called_once()
+
+
+def test_tree_fa3_capture_reuses_mask_across_steps_on_npu():
+    from dataclasses import dataclass, replace
+    from unittest.mock import patch
+
+    import pytest
+
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        pytest.skip("Requires Ascend FA3")
+    from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionMetadataBuilder
+    from vllm_ascend.attention.tree_attention.fa3_tree import AscendTreeVerifyFA3AttentionMetadataBuilder
+
+    @dataclass
+    class Common:
+        num_input_tokens: int
+        max_query_len: int
+        tree_mask: torch.Tensor | None = None
+        causal: bool = True
+
+        def replace(self, **kwargs):
+            return replace(self, **kwargs)
+
+    def init(builder, kv_cache_spec, layer_names, config, device):
+        builder.max_num_reqs = 2
+        builder.device = device
+        builder.capture_sizes = set()
+
+    def build(prefix, common, fast_build=False):
+        return SimpleNamespace(num_input_tokens=common.num_input_tokens, causal=common.causal)
+
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=7),
+        additional_config={"tree_spec_config": {"budget": 15}},
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=64),
+        model_config=SimpleNamespace(max_model_len=128),
+    )
+    with (
+        patch.object(AscendFlashAttentionMetadataBuilder, "__init__", init),
+        patch.object(AscendFlashAttentionMetadataBuilder, "build", side_effect=build),
+    ):
+        builder = AscendTreeVerifyFA3AttentionMetadataBuilder(None, [], config, torch.device("npu"))
+        assert builder.build_for_cudagraph_capture(Common(8, 8)).causal
+        captured = builder.build_for_cudagraph_capture(Common(32, 16))
+        assert not captured.causal
+        view = captured.fa3_tree_mask
+        for width in (24, 50):
+            mask = torch.randint(2, (16, width), dtype=torch.int8, device=builder.device)
+            replay = builder.build(0, Common(16, 16, mask))
+            assert not replay.causal
+            assert replay.fa3_tree_mask.data_ptr() == view.data_ptr()
+            assert torch.equal(view[:16, :width], mask)
+        mixed = torch.ones((40, 60), dtype=torch.int8, device=builder.device)
+        assert builder.build(0, Common(40, 24, mixed)).fa3_tree_mask.data_ptr() == mixed.data_ptr()
+        assert builder.build(0, Common(16, 16, mask)).fa3_tree_mask.data_ptr() == view.data_ptr()
+
+
 def test_verify_mixed_tree_on_npu():
     import pytest
 

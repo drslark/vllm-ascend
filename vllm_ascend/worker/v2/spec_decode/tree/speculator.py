@@ -39,6 +39,16 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
         super().load_model(target_model)
         self.tree_head = MegaTreeHead(self.model, self.candidate_size)
 
+    def _num_graph_context_tokens(self, num_reqs: int) -> int:
+        # DFlash stages the suffix beyond this count before replay. Keep the
+        # accepted tree context together so its projection matches eager mode.
+        return 0
+
+    def _prepare_graph_forward(self, num_reqs: int, attn_metadata: dict[str, Any] | None) -> None:
+        # Context KV is already complete. Only the draft FA3 tiling belongs here.
+        if attn_metadata is not None and self.supports_decode_metadata_update:
+            self._update_draft_decode_metadata(attn_metadata, num_reqs)
+
     def propose(
         self,
         input_batch: InputBatch,
