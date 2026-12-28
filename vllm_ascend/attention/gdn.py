@@ -566,6 +566,7 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         return
 
     def get_attn_backend(self) -> type[AttentionBackend]:
+        # TODO(vllm-project/vllm#71962): [PATCH] Adopt upstream tree backend selection when it supports GDN.
         if hasattr(self, "tree_state"):
             from vllm_ascend.attention.gdn_attn_builder import AscendGDNAttentionBackend
 

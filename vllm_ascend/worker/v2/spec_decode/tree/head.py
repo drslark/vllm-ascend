@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from vllm_ascend.models.qwen3_dflash2 import DFlash2Qwen3ForCausalLM
 
 
+# TODO(vllm-project/vllm#71962): [PATCH] Track TreeHead.draft signature changes while retaining the NPU selector.
 class MegaTreeHead:
     """Ascend counterpart of vLLM's ``TreeHead``."""
 

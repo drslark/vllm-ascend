@@ -110,6 +110,7 @@ def init_speculator(
     if qualname is None:
         raise NotImplementedError(f"{speculative_config.method} is not supported yet.")
 
+    # TODO(vllm-project/vllm#71940): [PATCH] Use native dispatch when DFlash2 advertises drafts_trees for MegaTree.
     if qualname == "vllm.v1.worker.gpu.spec_decode.dflash2.speculator.DFlash2Speculator":
         from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 

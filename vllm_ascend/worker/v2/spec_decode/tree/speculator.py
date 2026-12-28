@@ -33,22 +33,26 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
             self.draft_tokens = self.draft_tokens.new_zeros((self.max_num_reqs, budget))
 
         self._parents = torch.full((self.max_num_reqs, budget + 1), -1, dtype=torch.int32, device=device)
+        # TODO(vllm-project/vllm#71962): [PATCH] Reuse LiteTree parent storage when it supports per-request updates.
         self.spec_tree_parents = torch.arange(-1, budget, dtype=torch.int32, device=device).repeat(self.max_num_reqs, 1)
 
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
         self.tree_head = MegaTreeHead(self.model, self.candidate_size)
 
+    # TODO(vllm-project/vllm): [PATCH] Drop both DFlash overrides when replay stages the complete tree context once.
     def _num_graph_context_tokens(self, num_reqs: int) -> int:
         # DFlash stages the suffix beyond this count before replay. Keep the
         # accepted tree context together so its projection matches eager mode.
         return 0
 
+    # TODO(vllm-project/vllm): [PATCH] Restore the base hook together with _num_graph_context_tokens.
     def _prepare_graph_forward(self, num_reqs: int, attn_metadata: dict[str, Any] | None) -> None:
         # Context KV is already complete. Only the draft FA3 tiling belongs here.
         if attn_metadata is not None and self.supports_decode_metadata_update:
             self._update_draft_decode_metadata(attn_metadata, num_reqs)
 
+    # TODO(vllm-project/vllm#71962): [PATCH] Share LiteTree proposal hooks once they handle batched DFlash2 compaction.
     def propose(
         self,
         input_batch: InputBatch,
@@ -93,12 +97,15 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
             num_speculative_tokens=num_speculative_tokens,
         )
         if not dummy_run and num_speculative_tokens != 0:
+            # TODO(vllm-project/vllm#71962): [PATCH] Keep request indexing until LiteTree supports batched parents.
             self.spec_tree_parents[input_batch.idx_mapping] = self._parents[: input_batch.num_reqs]
         return tokens
 
+    # TODO(vllm-project/vllm#71940): [PATCH] Keep this BaseSpeculator hook when sample_tokens takes over the call.
     def commit_spec_tree(self, input_batch: InputBatch, num_sampled: torch.Tensor) -> None:
         self.model_state.commit_tree_step(input_batch, num_sampled)
 
+    # TODO(vllm-project/vllm#71962): [PATCH] Reuse draft dispatch when LiteTree accepts the MegaTree candidate head.
     def _generate_draft(
         self,
         num_reqs: int,

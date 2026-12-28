@@ -6,6 +6,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
+# TODO(vllm-project/vllm#71940): [PATCH] Drop this kernel when SpecTreeInputs.apply works on Triton Ascend.
 @triton.jit
 def _apply_parents(src, dst, mapping, qsl, cu, positions, slots: tl.constexpr, block: tl.constexpr):
     row = tl.program_id(0)
@@ -27,14 +28,14 @@ def _apply_parents(src, dst, mapping, qsl, cu, positions, slots: tl.constexpr, b
     tl.store(pos, tl.load(pos, valid, other=0) + depth - node, valid)
 
 
-# TODO(vllm-project/vllm#71940): Delete this adapter and _apply_parents once upstream
-# SpecTreeInputs.apply supports the pinned Triton Ascend runtime.
+# TODO(vllm-project/vllm#71940): [PATCH] Replace this adapter with SpecTreeInputs once its kernel works on Ascend.
 class AscendSpecTreeInputs:
     def __init__(self, parents_by_req, input_buffers):
         self.parents_by_req = parents_by_req
         rows, slots = parents_by_req.shape
         self.chain = torch.arange(-1, slots - 1, dtype=torch.int32, device=parents_by_req.device).repeat(rows, 1)
         self.parents = self.chain.clone()
+        # TODO(vllm-project/vllm#71940): [PATCH] Drop this assignment when SpecTreeInputs supplies the capture chain.
         input_buffers.spec_tree_chain = self.chain
 
     def apply(self, input_batch, dummy_run):
@@ -60,6 +61,7 @@ class AscendSpecTreeInputs:
         input_batch.spec_tree_parents = self.parents[:padded]
 
 
+# TODO(vllm-project/vllm#71962): [PATCH] Share topology preparation when upstream supports packed GDN rows.
 @triton.jit
 def _prepare_step_kernel(
     parents,
@@ -110,6 +112,7 @@ def packed_rows(counts):
     return np.stack((rows, np.cumsum(sizes) - sizes), axis=1).astype(np.int32)
 
 
+# TODO(vllm-project/vllm#71962): [PATCH] Reuse TreeState once it handles batched GDN history and paths.
 class AscendTreeState:
     def __init__(self, config, device, slots):
         scheduler = config.scheduler_config

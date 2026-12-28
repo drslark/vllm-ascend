@@ -194,7 +194,7 @@ class NPUModelRunner(GPUModelRunner):
         # Ascend-specific configurations
         self.ascend_config = get_ascend_config()
         # MegaTree can verify more nodes than DFlash2 predicts positions.
-        # Keep this split when adopting upstream tree hooks.
+        # TODO(vllm-project/vllm): [PATCH] Keep both widths until GPUModelRunner supports a distinct tree budget.
         draft_config = vllm_config
         if self.ascend_config.tree_spec_config is not None:
             vllm_config = self.ascend_config.tree_spec_config.target_config(draft_config)
@@ -284,7 +284,7 @@ class NPUModelRunner(GPUModelRunner):
         self.pd_dspark_aux_layer_ids: tuple[int, ...] = ()
         self._dspark_prefill_progress: dict[str, tuple[str, int]] = {}
 
-        # TODO(vllm-project/vllm#71940): Delete this field once GPUModelRunner owns spec_tree.
+        # TODO(vllm-project/vllm#71940): [PATCH] Remove this field once GPUModelRunner owns spec_tree.
         self.spec_tree: AscendSpecTreeInputs | None = None
         self.speculator: Any
         if self.speculator is not None:
@@ -410,9 +410,8 @@ class NPUModelRunner(GPUModelRunner):
         if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
             self._start_dump_data()
         self.model_state.prompt_logprobs_worker = self.prompt_logprobs_worker
-        # TODO(vllm-project/vllm#71940): Delete this load_model hook when the pinned runner
-        # initializes SpecTreeInputs and selects a tree sampler compatible with Ascend.
-        # Upstream also defines spec_tree_parents on non-tree speculators with value None.
+        # TODO(vllm-project/vllm#71940): [PATCH] Drop when vLLM installs NPU-compatible tree inputs and sampler.
+        # Non-tree speculators may also define spec_tree_parents with value None.
         if getattr(self.speculator, "spec_tree_parents", None) is not None:
             from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
 
@@ -1389,6 +1388,7 @@ class NPUModelRunner(GPUModelRunner):
         # tree position remapping first, then update RoPE exactly once from the
         # final positions for both tree and non-tree batches.
         result = super().prepare_attn(input_batch)
+        # TODO(vllm-project/vllm#71940): [PATCH] Drop apply once execute_model does it. Update RoPE after remapping.
         if self.spec_tree is not None:
             self.spec_tree.apply(input_batch, dummy_run=False)
         update_cos_sin(input_batch.positions)
@@ -1409,7 +1409,7 @@ class NPUModelRunner(GPUModelRunner):
 
     def sample(self, hidden_states, input_batch, grammar_output):
         result = self._sample_impl(hidden_states, input_batch, grammar_output)
-        # TODO(vllm-project/vllm#71940): Remove this hook when sample_tokens commits the tree directly.
+        # TODO(vllm-project/vllm#71940): [PATCH] Remove this wrapper when sample_tokens calls commit_spec_tree directly.
         if self.spec_tree is not None:
             self.speculator.commit_spec_tree(input_batch, result[1])
         return result

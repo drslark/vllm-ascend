@@ -10,6 +10,7 @@ from .commit import AscendKeyValueCommit, AscendMambaCommit
 from .tree import AscendTreeState
 
 
+# TODO(vllm-project/vllm#71962): [PATCH] Reuse TreeVerifyMixin layer grouping once it supports early GDN binding.
 class AscendTreeVerifyMixin:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -36,6 +37,7 @@ class AscendTreeVerifyMixin:
         )
         self._tree_commits = [(commit, names) for commit, names in commits if names]
 
+    # TODO(vllm-project/vllm#71962): [PATCH] Share cache binding once GDN can omit per-layer cache views.
     def initialize_kv_cache(self, kv_cache_config, block_tables):
         super().initialize_kv_cache(kv_cache_config, block_tables)
         layers = self.vllm_config.compilation_config.static_forward_context
@@ -44,10 +46,12 @@ class AscendTreeVerifyMixin:
             if isinstance(commit, AscendKeyValueCommit):
                 commit.bind_kv_caches(kv_cache_config, {name: layers[name].kv_cache for name in names})
 
+    # TODO(vllm-project/vllm#71962): [PATCH] Delegate request reset once upstream restores GDN history on slot reuse.
     def add_request(self, req_index, new_req_data):
         super().add_request(req_index, new_req_data)
         self.tree.history[req_index].copy_(self.tree.initial)
 
+    # TODO(vllm-project/vllm#71962): [PATCH] Reuse record_tree_step once it handles mixed prefill and batched GDN.
     def record_tree_step(self, batch, prefill, num_reqs, capture, slots):
         counts = np.diff(batch.query_start_loc_np[: num_reqs + 1]).astype(np.int32) - 1
         slot_mappings = None
@@ -60,6 +64,7 @@ class AscendTreeVerifyMixin:
         self.tree.prepare_step(batch, counts, slot_mappings)
         return torch.from_numpy(counts)
 
+    # TODO(vllm-project/vllm#71962): [PATCH] Share commit dispatch once it accepts the live batch and sampled counts.
     def commit_tree_step(self, input_batch, num_sampled):
         idx_mapping = input_batch.idx_mapping
         path = input_batch.spec_tree_path

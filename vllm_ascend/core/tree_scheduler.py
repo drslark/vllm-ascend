@@ -9,6 +9,7 @@ from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 
 
+# TODO(vllm-project/vllm): [PATCH] Remove this override when Scheduler sizes tree budget and draft depth separately.
 class TreeScheduler(Scheduler):
     """Reserve target tree rows while keeping the DFlash2 draft depth unchanged."""
 
@@ -28,6 +29,7 @@ class TreeScheduler(Scheduler):
             if not issubclass(group.manager_cls, MambaManager)
         )
 
+    # TODO(vllm-project/vllm): [PATCH] Delegate once vLLM separates tree totals from per-depth counters.
     def make_spec_decoding_stats(
         self,
         spec_decoding_stats: SpecDecodingStats | None,

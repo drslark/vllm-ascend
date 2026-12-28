@@ -7,6 +7,7 @@ from vllm.triton_utils import tl, triton
 from .tree import AscendTreeState
 
 
+# TODO(vllm-project/vllm#71962): [PATCH] Replace with _key_value_commit_kernel once it supports FA3 page strides.
 @triton.jit
 def _commit_rows(
     cache, slots, starts, path, page_stride, block_size, row_stride, width: tl.constexpr, tile: tl.constexpr
@@ -26,6 +27,7 @@ def _commit_rows(
             tl.store(cache + dst // block_size * page_stride + dst % block_size * row_stride + lane, x, valid)
 
 
+# TODO(vllm-project/vllm#71962): [PATCH] Reuse KeyValueCommit once it handles Ascend FA3 page strides.
 class AscendKeyValueCommit:
     def __init__(self, tree: AscendTreeState):
         self.tree = tree
@@ -61,6 +63,7 @@ class AscendKeyValueCommit:
             )
 
 
+# TODO(vllm-project/vllm#71962): [PATCH] Reuse MambaCommit once it updates per-request GDN history indices.
 class AscendMambaCommit:
     def __init__(self, tree: AscendTreeState):
         self.tree = tree
@@ -80,6 +83,7 @@ class AscendMambaCommit:
         tree.history[idx_mapping] = torch.where(num_sampled[:n, None] <= 1, tree.initial, history).int()
 
 
+# TODO(vllm-project/vllm#71962): [PATCH] Reuse _gather_accepted_rows once it handles batched positions and aux states.
 def compact_draft_inputs(batch, path, hidden, aux):
     """Gather accepted target rows in path order, leaving prefill untouched."""
     tokens = torch.arange(batch.num_tokens, device=path.device)

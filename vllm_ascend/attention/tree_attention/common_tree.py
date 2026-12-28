@@ -28,6 +28,7 @@ class TreeSpecConfig:
     budget: int | None = Field(default=None, ge=1, le=128, strict=True)
     candidate_size: Literal[64] = 64
 
+    # TODO(vllm-project/vllm): [PATCH] Remove this copy when vLLM separates tree budget from draft depth.
     def target_config(self, config: VllmConfig) -> VllmConfig:
         """Size target model, request buffers, caches and graphs from the node count.
 
@@ -41,6 +42,7 @@ class TreeSpecConfig:
         target.speculative_config.num_speculative_tokens = self.budget
         return target
 
+    # TODO(vllm-project/vllm#71940): [PATCH] Delegate shared checks to VllmConfig when drafts_trees is set.
     def validate_runtime(self, vllm_config: VllmConfig) -> None:
         spec = vllm_config.speculative_config
         draft = spec.draft_model_config if spec is not None else None
@@ -78,6 +80,7 @@ class TreeSpecConfig:
         if vllm_config.cache_config.enable_prefix_caching:
             raise ValueError("MegaTree requires --no-enable-prefix-caching")
 
+    # TODO(vllm-project/vllm#71940): [PATCH] Delegate shared checks to InputProcessor when drafts_trees is set.
     def validate_sampling_params(self, params: SamplingParams) -> None:
         """Reject unsupported tree sampling before the request reaches EngineCore."""
         if (
@@ -133,6 +136,7 @@ def max_decode_width(vllm_config: VllmConfig) -> int:
     return 1 + max(spec.num_speculative_tokens, tree.budget)
 
 
+# TODO(vllm-project/vllm): [PATCH] Remove with TreeScheduler when vLLM handles separate tree budgets.
 def enforce_tree_scheduler(vllm_config: VllmConfig) -> None:
     tree = get_tree_spec_config(vllm_config)
     if tree is None or tree.budget in (None, vllm_config.num_speculative_tokens):

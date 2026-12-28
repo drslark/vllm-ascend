@@ -341,6 +341,7 @@ class NPUPlatform(Platform):
         _, total_memory = torch.npu.mem_get_info(device_id)
         return total_memory
 
+    # TODO(vllm-project/vllm#71940): [PATCH] Drop this hook when InputProcessor covers all MegaTree sampling limits.
     @classmethod
     def validate_request(cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams) -> None:
         super().validate_request(processed_inputs, params)
@@ -355,6 +356,7 @@ class NPUPlatform(Platform):
     @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
         backend = _select_attn_backend_cls(attn_selector_config)
+        # TODO(vllm-project/vllm#71940): [PATCH] Keep FA3 routing when adopting check_spec_tree_support.
         backend = _resolve_tree_fa3_backend(backend, attn_selector_config)
 
         # Upstream rejects a dtype the selected backend cannot store from
@@ -559,6 +561,7 @@ class NPUPlatform(Platform):
             HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
             return
 
+        # TODO(vllm-project/vllm): [PATCH] Drop this copy once hybrid block sizing includes the full tree width.
         tree = get_tree_spec_config(vllm_config)
         if tree is not None:
             vllm_config = tree.target_config(vllm_config)
@@ -668,6 +671,7 @@ class NPUPlatform(Platform):
         apply_model_overrides(vllm_config)
         _fix_upstream_eplb_config(vllm_config, ascend_config)
         _configure_scheduler(vllm_config, ascend_config)
+        # TODO(vllm-project/vllm): [PATCH] Keep the default scheduler once it supports separate tree budgets.
         enforce_tree_scheduler(vllm_config)
         _update_compilation_modes(vllm_config, ascend_config)
         _setup_compile_backend(

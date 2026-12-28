@@ -10,6 +10,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm_ascend.ops.triton.sample.categorical_sample import categorical_sample
 
 
+# TODO(vllm-project/vllm#71940): [PATCH] Reuse _tree_accept_kernel once supported by Triton Ascend.
 @triton.jit
 def _walk(
     parents,
@@ -47,9 +48,11 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.v2.input_batch import AscendInputBatch
 
 
+# TODO(vllm-project/vllm#71940): [PATCH] Reuse TreeRejectionSampler once it supports NPU sampling and path reuse.
 class TreeRejectionSampler:
     """Verify a tree against target samples and record the accepted path."""
 
+    # TODO(vllm-project/vllm#71940): [PATCH] Inherit this flag when adopting TreeRejectionSampler.
     enable_adaptive_verification = False
 
     def __init__(self, sampler, max_num_reqs: int, tree_size: int, device: torch.device):
@@ -112,6 +115,7 @@ class TreeRejectionSampler:
             triton.next_power_of_2(slots),
         )
         num_rejected = torch.where(active, num_logits - num_sampled, 0).to(torch.int32)
+        # TODO(vllm-project/vllm#71940): [PATCH] Drop this write when the upstream sampler owns the batch path.
         input_batch.spec_tree_path = path
         return SamplerOutput(
             sampled_token_ids=sampled,
