@@ -1,26 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
-from types import SimpleNamespace
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, call, patch
 
 import numpy as np
+import pytest
 import torch
 
+from vllm_ascend.attention.tree_attention.common_tree import (
+    enforce_tree_scheduler,
+    get_tree_spec_config,
+    max_decode_width,
+)
 from vllm_ascend.worker.v2.spec_decode.tree_utils.commit import AscendMambaCommit, compact_draft_inputs
-from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import packed_rows
+from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs, AscendTreeState, packed_rows
+from vllm_ascend.worker.v2.spec_decode.tree_utils.verify_state import AscendTreeVerifyMixin
+
+
+@pytest.fixture
+def npu():
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        pytest.skip("Requires Ascend NPU")
+    return torch.device("npu")
+
+
+def tree_config(max_reqs=3):
+    return NS(
+        scheduler_config=NS(max_num_seqs=max_reqs, max_num_batched_tokens=64),
+        model_config=NS(max_model_len=128, hf_text_config=NS(linear_conv_kernel_dim=4)),
+    )
 
 
 def test_qwen3_5_tree_model_state_selection(monkeypatch):
     from vllm_ascend.worker.v2 import model_states
     from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
     from vllm_ascend.worker.v2.model_states.qwen3_5 import AscendQwen3_5ModelState
-    from vllm_ascend.worker.v2.spec_decode.tree_utils.verify_state import AscendTreeVerifyMixin
 
-    config = SimpleNamespace(
-        model_config=SimpleNamespace(is_hybrid=True, architectures=["Qwen3_5ForConditionalGeneration"]),
+    config = NS(
+        model_config=NS(is_hybrid=True, architectures=["Qwen3_5ForConditionalGeneration"]),
         additional_config={"tree_spec_config": {}},
     )
-    monkeypatch.setattr(
-        model_states, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda cap: True)
-    )
+    monkeypatch.setattr(model_states, "get_current_hardware_profile", lambda: NS(supports=lambda cap: True))
     monkeypatch.setattr(model_states, "_has_encoder_only_layers", lambda cfg: False)
     model = torch.nn.Identity()
     assert model_states._resolve_ascend_model_state_cls(config, model) is AscendQwen3_5ModelState
@@ -30,21 +49,15 @@ def test_qwen3_5_tree_model_state_selection(monkeypatch):
 
 
 def test_tree_budget_only_changes_target_width():
-    from vllm_ascend.attention.tree_attention.common_tree import (
-        enforce_tree_scheduler,
-        get_tree_spec_config,
-        max_decode_width,
-    )
-
-    class Config(SimpleNamespace):
+    class Config(NS):
         @property
         def num_speculative_tokens(self):
             return self.speculative_config.num_speculative_tokens
 
     for budget in (None, 1, 15, 32, 128):
         config = Config(
-            speculative_config=SimpleNamespace(num_speculative_tokens=15),
-            scheduler_config=SimpleNamespace(scheduler_cls=None, async_scheduling=True),
+            speculative_config=NS(num_speculative_tokens=15),
+            scheduler_config=NS(scheduler_cls=None, async_scheduling=True),
             additional_config={"tree_spec_config": {} if budget is None else {"budget": budget}},
         )
         target = get_tree_spec_config(config).target_config(config)
@@ -60,22 +73,16 @@ def test_tree_budget_only_changes_target_width():
 
 
 def test_invalid_tree_budget():
-    import pytest
-
-    from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
-
     for budget in (0, 129, -1, True, 1.5):
-        config = SimpleNamespace(additional_config={"tree_spec_config": {"budget": budget}})
+        config = NS(additional_config={"tree_spec_config": {"budget": budget}})
         with pytest.raises(ValueError, match="tree_spec_config"):
             get_tree_spec_config(config)
 
 
 def test_dummy_and_zero_draft_share_chain():
-    from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs
-
-    buffers = SimpleNamespace()
+    buffers = NS()
     inputs = AscendSpecTreeInputs(torch.tensor([[-1, 0, 0], [-1, 0, 0]]), buffers)
-    batch = SimpleNamespace(num_reqs=1, num_reqs_after_padding=2, num_draft_tokens=0)
+    batch = NS(num_reqs=1, num_reqs_after_padding=2, num_draft_tokens=0)
     for dummy in (True, False):
         inputs.apply(batch, dummy)
         assert batch.spec_tree_parents.data_ptr() == buffers.spec_tree_chain.data_ptr()
@@ -88,85 +95,62 @@ def test_packed_rows_keep_zero_draft_decodes():
 
 
 def test_history_tracks_nodes_not_accepted_length():
-    tree = SimpleNamespace(
-        width=4, initial=torch.arange(3, dtype=torch.int32), history=torch.zeros(3, 3, dtype=torch.int32)
-    )
-    idx_mapping = torch.tensor([2, 0, 1])
-    path = torch.tensor([[0, 2, 5], [-1, -1, -1], [0, 4, -1]])
-    tree.path = path
-    AscendMambaCommit(tree).commit(SimpleNamespace(idx_mapping=idx_mapping), torch.tensor([3, 0, 2]))
+    tree = AscendTreeState(tree_config(), "cpu", 6)
+    tree.path = torch.tensor([[0, 2, 5], [-1, -1, -1], [0, 4, -1]])
+    batch = NS(idx_mapping=torch.tensor([2, 0, 1]))
+    AscendMambaCommit(tree).commit(batch, torch.tensor([3, 0, 2]))
     assert tree.history.tolist() == [[0, 1, 2], [1, 2, 6], [2, 4, 7]]
 
 
 def test_sample_commits_current_tree_batch_once():
-    from unittest.mock import Mock
-
     from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 
-    batch = SimpleNamespace(spec_tree_path=None)
+    batch = object()
     result = (object(), torch.tensor([2]), torch.tensor([1]))
-
-    def sample(hidden_states, input_batch, grammar_output):
-        input_batch.spec_tree_path = torch.tensor([[0, 2]])
-        return result
-
-    def commit(input_batch, num_sampled):
-        assert input_batch is batch
-        assert input_batch.spec_tree_path.tolist() == [[0, 2]]
-        assert num_sampled is result[1]
-
-    speculator = Mock()
-    speculator.commit_spec_tree.side_effect = commit
-    runner = SimpleNamespace(spec_tree=object(), speculator=speculator, _sample_impl=sample)
+    runner = Mock(spec_tree=object())
+    runner._sample_impl.return_value = result
     assert NPUModelRunner.sample(runner, None, batch, None) is result
+    assert runner.mock_calls == [
+        call._sample_impl(None, batch, None),
+        call.speculator.commit_spec_tree(batch, result[1]),
+    ]
     runner.spec_tree = None
     assert NPUModelRunner.sample(runner, None, batch, None) is result
-    speculator.commit_spec_tree.assert_called_once()
+    runner.speculator.commit_spec_tree.assert_called_once()
 
 
 def test_tree_commit_shares_sampler_path_until_next_step():
-    from unittest.mock import Mock, patch
-
     from vllm.model_executor.layers.attention import Attention
     from vllm.model_executor.layers.mamba.abstract import MambaBase
 
-    from vllm_ascend.worker.v2.spec_decode.tree_utils.verify_state import AscendTreeVerifyMixin
-
-    layer = Mock(spec=MambaBase)
-
-    attention = Mock(spec=Attention)
-    draft = Mock(spec=Attention)
+    layer, attention = Mock(spec=MambaBase), Mock(spec=Attention)
     attention.kv_cache = (torch.zeros(3, 4, 8), torch.zeros(3, 4, 8))
+    layers = {"gdn": layer, "kv": attention, "draft": Mock(spec=Attention)}
 
     class Base:
-        def initialize_kv_cache(self, kv_cache_config, block_tables):
-            pass
+        initialize_kv_cache = Mock()
 
     class State(AscendTreeVerifyMixin, Base):
-        model = SimpleNamespace(modules=lambda: [layer, attention])
+        model = NS(modules=lambda: [layer, attention])
         num_accepted_tokens_gpu = torch.zeros(2)
-        vllm_config = SimpleNamespace(
-            num_speculative_tokens=3,
-            scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
-            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(linear_conv_kernel_dim=4)),
-            compilation_config=SimpleNamespace(static_forward_context={"gdn": layer, "kv": attention, "draft": draft}),
-        )
+        vllm_config = tree_config(2)
+        vllm_config.num_speculative_tokens = 3
+        vllm_config.compilation_config = NS(static_forward_context=layers)
 
     state = State()
     (kv, kv_names), (mamba, mamba_names) = state._tree_commits
     assert kv_names == ["kv"] and mamba_names == ["gdn"]
     assert layer.tree_state is state.tree is kv.tree is mamba.tree
-    group = SimpleNamespace(layer_names=["kv", "draft"])
-    state.initialize_kv_cache(SimpleNamespace(kv_cache_groups=[group]), None)
+    group = NS(layer_names=["kv", "draft"])
+    state.initialize_kv_cache(NS(kv_cache_groups=[group]), None)
     assert list(kv.layers) == [cache.data_ptr() for cache in attention.kv_cache]
-    batch = SimpleNamespace(
+    batch = NS(
         num_reqs=1,
         is_dummy=False,
         num_draft_tokens=3,
         idx_mapping=torch.tensor([1]),
         query_start_loc=torch.tensor([0, 4]),
         query_start_loc_np=np.array([0, 4]),
-        seq_lens=torch.tensor([4]),
         spec_tree_parents=torch.tensor([[-1, 0, 0, 2]]),
         spec_tree_path=torch.tensor([[0, 2, 3, -1]]),
     )
@@ -193,31 +177,22 @@ def test_tree_commit_shares_sampler_path_until_next_step():
     assert state.tree.slot_mappings is None
     assert state.tree.history[1].tolist() == [2, 4, 5]
 
-    State.model = SimpleNamespace(modules=lambda: [layer])
+    State.model = NS(modules=lambda: [layer])
     assert [names for _, names in State()._tree_commits] == [["gdn"]]
 
 
 def test_root_only_commit_ignores_previous_path():
-    from vllm_ascend.worker.v2.spec_decode.tree_utils.verify_state import AscendTreeVerifyMixin
-
-    tree = SimpleNamespace(slot_mappings=None, initial=torch.arange(3), history=torch.tensor([[2, 4, 7], [1, 2, 6]]))
-    state = SimpleNamespace(tree=tree)
-    AscendTreeVerifyMixin.commit_tree_step(
-        state,
-        SimpleNamespace(
-            idx_mapping=torch.tensor([1]),
-            query_start_loc=torch.tensor([0, 1]),
-            spec_tree_path=torch.tensor([[0, 2, 5]]),
-        ),
-        torch.tensor([1]),
-    )
+    tree = AscendTreeState(tree_config(2), "cpu", 6)
+    tree.history[:] = torch.tensor([[2, 4, 7], [1, 2, 6]])
+    batch = NS(idx_mapping=torch.tensor([1]), spec_tree_path=torch.tensor([[0, 2, 5]]))
+    AscendTreeVerifyMixin.commit_tree_step(NS(tree=tree), batch, torch.tensor([1]))
     assert tree.history.tolist() == [[2, 4, 7], [0, 1, 2]]
 
 
 def test_draft_compaction_skips_siblings_and_preserves_long_prefill():
     hidden = torch.arange(40).unsqueeze(1)
     aux = hidden.clone() + 100
-    batch = SimpleNamespace(
+    batch = NS(
         num_tokens=40,
         num_reqs=2,
         query_start_loc=torch.tensor([0, 34, 40]),
@@ -229,24 +204,26 @@ def test_draft_compaction_skips_siblings_and_preserves_long_prefill():
     assert batch.positions.tolist()[:37] == [*range(34), 10, 11, 12]
 
 
-def test_propose_compacts_before_dflash_and_publishes_new_parents():
-    from unittest.mock import patch
-
-    from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
-
+@pytest.fixture
+def spec():
     from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
 
-    spec = object.__new__(AscendDFlash2TreeSpeculator)
+    return object.__new__(AscendDFlash2TreeSpeculator)
+
+
+def test_propose_compacts_before_dflash_and_publishes_new_parents(spec):
+    from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+
     spec.spec_tree_parents = torch.full((2, 4), -1, dtype=torch.int32)
     spec._parents = torch.tensor([[-1, 0, 0, 2]], dtype=torch.int32)
-    batch = SimpleNamespace(
+    batch = NS(
         num_reqs=1,
         num_tokens=4,
         query_start_loc=torch.tensor([0, 4]),
         positions=torch.tensor([7, 8, 8, 9]),
         idx_mapping=torch.tensor([1]),
     )
-    spec.model_state = SimpleNamespace(tree=SimpleNamespace(path=torch.tensor([[0, 2, 3, -1]])))
+    spec.model_state = NS(tree=NS(path=torch.tensor([[0, 2, 3, -1]])))
 
     def propose(batch, metadata, slots, hidden, aux, *args, **kwargs):
         assert hidden[:3].tolist() == [0, 2, 3]
@@ -260,8 +237,9 @@ def test_propose_compacts_before_dflash_and_publishes_new_parents():
 
 
 def test_conv_history_fits_standard_dflash_state():
-    tree = SimpleNamespace(width=4, initial=torch.arange(3, dtype=torch.int32), history=torch.arange(3).int()[None])
-    idx_mapping = torch.tensor([0])
+    tree = AscendTreeState(tree_config(1), "cpu", 16)
+    commit = AscendMambaCommit(tree)
+    batch = NS(idx_mapping=torch.tensor([0]))
     # 3 initial taps plus 15 speculative columns. The root always survives.
     cache = torch.arange(18)
     expected = cache[:3].clone()
@@ -271,24 +249,22 @@ def test_conv_history_fits_standard_dflash_state():
         cache[:2] = prefix[1:]
         cache[2:] = inputs
         tree.path = torch.tensor([path])
-        AscendMambaCommit(tree).commit(SimpleNamespace(idx_mapping=idx_mapping), torch.tensor([len(path)]))
+        commit.commit(batch, torch.tensor([len(path)]))
         expected = torch.cat((expected, inputs[path]))[-3:]
         assert torch.equal(cache[tree.history[0].long()], expected)
 
 
 def test_tree_sampler_reuses_path_without_stale_nodes():
-    from unittest.mock import patch
-
     from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
 
-    sampler = SimpleNamespace(
+    sampler = NS(
         compute_nans=False,
-        req_states=SimpleNamespace(prefill_len=SimpleNamespace(gpu=torch.tensor([1]))),
-        sampling_states=SimpleNamespace(temperature=SimpleNamespace(np=np.array([0.0]))),
+        req_states=NS(prefill_len=NS(gpu=torch.tensor([1]))),
+        sampling_states=NS(temperature=NS(np=np.array([0.0]))),
     )
     verify = TreeRejectionSampler(sampler, 8, 33, torch.device("cpu"))
     assert verify.enable_adaptive_verification is False
-    batch = SimpleNamespace(
+    batch = NS(
         num_reqs=1,
         idx_mapping_np=np.array([0]),
         idx_mapping=torch.tensor([0]),
@@ -315,12 +291,7 @@ def test_tree_sampler_reuses_path_without_stale_nodes():
             assert batch.spec_tree_path[0, count:].tolist() == [-1] * (33 - count)
 
 
-def test_tree_graph_stages_context_once_before_replay():
-    from unittest.mock import Mock
-
-    from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
-
-    spec = object.__new__(AscendDFlash2TreeSpeculator)
+def test_tree_graph_stages_context_once_before_replay(spec):
     spec.num_speculative_steps = 7
     spec.max_num_tokens = 64
     spec._num_rejected = None
@@ -329,7 +300,7 @@ def test_tree_graph_stages_context_once_before_replay():
     spec.supports_decode_metadata_update = True
     spec._update_draft_decode_metadata = Mock()
     hidden = torch.zeros(16, 2)
-    batch = SimpleNamespace(num_reqs=1, num_tokens=16)
+    batch = NS(num_reqs=1, num_tokens=16)
     spec._prepare_graph_replay(batch, 1, hidden, None, torch.tensor([10]), False)
     spec._store_hidden_states.assert_called_once_with(16, hidden, None, 0)
     spec._precompute_context_kv.assert_called_once_with(0, 16)
@@ -338,41 +309,52 @@ def test_tree_graph_stages_context_once_before_replay():
     spec._precompute_context_kv.assert_called_once()
 
 
-def test_tree_draft_fa3_tiling_preserves_active_prefix_and_query_width():
-    from unittest.mock import patch
+@pytest.fixture
+def fa3_config():
+    from vllm.config.compilation import CUDAGraphMode
 
-    import pytest
+    config = tree_config(1)
+    config.parallel_config = NS(prefill_context_parallel_size=1)
+    config.compilation_config = NS(cudagraph_capture_sizes=[], cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY)
+    config.speculative_config = NS(num_speculative_tokens=7, enforce_eager=False)
+    config.additional_config = {"tree_spec_config": {"budget": 15}}
+    return config
 
-    if not hasattr(torch, "npu") or not torch.npu.is_available():
-        pytest.skip("Requires Ascend FA3")
+
+def fa3_batch(offsets, lengths, device, parents=None, *, padded_tokens=None):
+    from vllm_ascend.attention.utils import AscendCommonAttentionMetadata
+
+    q, lens = torch.tensor(offsets), torch.tensor(lengths)
+    tokens = padded_tokens or offsets[-1]
+    return AscendCommonAttentionMetadata(
+        query_start_loc_cpu=q,
+        query_start_loc=q.to(device),
+        seq_lens=lens.to(device),
+        seq_lens_cpu_upper_bound=lens,
+        num_reqs=len(lengths),
+        num_actual_tokens=tokens,
+        num_input_tokens=tokens,
+        max_query_len=int(q.diff().max()),
+        max_seq_len=max(lengths),
+        block_table_tensor=torch.zeros(len(lengths), 1),
+        slot_mapping=torch.arange(tokens),
+        spec_tree_parents=parents,
+    )
+
+
+def test_tree_draft_fa3_tiling_preserves_active_prefix_and_query_width(npu, fa3_config):
     from vllm_ascend.attention.tree_attention.fa3_tree import AscendTreeDraftFA3AttentionMetadataBuilder
 
-    builder = object.__new__(AscendTreeDraftFA3AttentionMetadataBuilder)
-    builder.use_graph_buffers = True
-    builder.max_num_reqs = 2
+    builder = AscendTreeDraftFA3AttentionMetadataBuilder(NS(block_size=128), [], fa3_config, npu)
     spec = (4, 1, 128, torch.bfloat16, 0.1, 0.0, None)
-    builder.scheduler_specs, builder.scheduler_buffers = {spec}, {}
-    builder.block_size = 128
-    offsets = torch.tensor([0, 8, 8])
-    common = SimpleNamespace(
-        num_reqs=2,
-        num_actual_tokens=16,
-        num_input_tokens=16,
-        max_query_len=8,
-        query_start_loc_cpu=offsets,
-        query_start_loc=offsets,
-        seq_lens=torch.tensor([24, 0]),
-        block_table_tensor=torch.zeros(2, 1),
-        slot_mapping=torch.arange(16),
-        causal=False,
-        pcp_partitioned=False,
-    )
+    builder.scheduler_specs.add(spec)
+    common = fa3_batch([0, 8, 8], [24, 0], "cpu", padded_tokens=16).replace(causal=False)
     with patch("vllm_ascend.attention.flash_attention_v3.get_scheduler_metadata") as tiling:
         tiling.return_value = torch.zeros(8)
         first = builder.build(0, common).scheduler_metadata[spec]
         assert tiling.call_args.kwargs["batch_size"] == 1
         assert tiling.call_args.kwargs["max_seqlen_q"] == 8
-        offsets[2] = 16
+        common.query_start_loc_cpu[2] = 16
         common.seq_lens[1] = 24
         tiling.return_value = torch.ones(8)
         second = builder.build(0, common).scheduler_metadata[spec]
@@ -381,110 +363,52 @@ def test_tree_draft_fa3_tiling_preserves_active_prefix_and_query_width():
         assert first.all()
 
 
-def test_tree_fa3_capture_reuses_mask_across_steps_on_npu():
-    from dataclasses import dataclass, replace
-    from unittest.mock import patch
-
-    import pytest
-
-    if not hasattr(torch, "npu") or not torch.npu.is_available():
-        pytest.skip("Requires Ascend FA3")
-    from vllm_ascend.attention.flash_attention_v3 import AscendFlashAttentionMetadataBuilder
+def test_tree_fa3_capture_reuses_mask_across_steps_on_npu(npu, fa3_config):
     from vllm_ascend.attention.tree_attention.fa3_tree import AscendTreeVerifyFA3AttentionMetadataBuilder
 
-    @dataclass
-    class Common:
-        num_input_tokens: int
-        max_query_len: int
-        spec_tree_parents: torch.Tensor | None = None
-        query_start_loc_cpu: torch.Tensor | None = None
-        seq_lens_cpu_upper_bound: torch.Tensor | None = None
-        seq_lens: torch.Tensor | None = None
-        causal: bool = True
-
-        def replace(self, **kwargs):
-            return replace(self, **kwargs)
-
-    def init(builder, kv_cache_spec, layer_names, config, device):
-        builder.max_num_reqs = 2
-        builder.device = device
-        builder.capture_sizes = set()
-
-    def build(prefix, common, fast_build=False):
-        return SimpleNamespace(num_input_tokens=common.num_input_tokens, causal=common.causal)
-
-    config = SimpleNamespace(
-        speculative_config=SimpleNamespace(num_speculative_tokens=7),
-        additional_config={"tree_spec_config": {"budget": 15}},
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=64),
-        model_config=SimpleNamespace(max_model_len=128),
-    )
-    with (
-        patch.object(AscendFlashAttentionMetadataBuilder, "__init__", init),
-        patch.object(AscendFlashAttentionMetadataBuilder, "build", side_effect=build),
-    ):
-        builder = AscendTreeVerifyFA3AttentionMetadataBuilder(None, [], config, torch.device("npu"))
-        assert builder.build_for_cudagraph_capture(Common(8, 8)).causal
-        captured = builder.build_for_cudagraph_capture(Common(32, 16))
-        assert not captured.causal
-        view = captured.fa3_tree_mask
-        parents = torch.arange(-1, 15, device=builder.device).view(1, -1)
-        for width in (24, 50):
-            lengths = torch.tensor([width])
-            common = Common(32, 16, parents, torch.tensor([0, 16, 32]), lengths, lengths.to(builder.device))
-            replay = builder.build(0, common)
-            assert not replay.causal
-            assert replay.fa3_tree_mask.data_ptr() == view.data_ptr()
-            assert torch.equal(view[:16, :width].cpu(), torch.ones(16, width, dtype=torch.int8).triu(width - 15))
-            assert view[16:, :width].all()
-        lengths = torch.tensor([60, 50])
-        mixed = Common(40, 24, parents.repeat(2, 1), torch.tensor([0, 24, 40]), lengths, lengths.to(builder.device))
-        assert builder.build(0, mixed).fa3_tree_mask.data_ptr() != view.data_ptr()
-        assert builder.build(0, common).fa3_tree_mask.data_ptr() == view.data_ptr()
+    builder = AscendTreeVerifyFA3AttentionMetadataBuilder(NS(block_size=128), [], fa3_config, npu)
+    assert builder.build_for_cudagraph_capture(fa3_batch([0, 8], [8], npu)).causal
+    captured = builder.build_for_cudagraph_capture(fa3_batch([0, 16, 32], [16, 16], npu))
+    assert not captured.causal
+    view = captured.fa3_tree_mask
+    parents = torch.arange(-1, 15, device=npu)[None]
+    for width in (24, 50):
+        common = fa3_batch([0, 16, 32], [width, 0], npu, parents)
+        replay = builder.build(0, common)
+        assert not replay.causal
+        assert replay.fa3_tree_mask.data_ptr() == view.data_ptr()
+        assert torch.equal(view[:16, :width].cpu(), torch.ones(16, width, dtype=torch.int8).triu(width - 15))
+        assert view[16:, :width].all()
+    mixed = fa3_batch([0, 24, 40], [60, 50], npu, parents.repeat(2, 1))
+    assert builder.build(0, mixed).fa3_tree_mask.data_ptr() != view.data_ptr()
+    assert builder.build(0, common).fa3_tree_mask.data_ptr() == view.data_ptr()
 
 
-def test_verify_mixed_tree_on_npu():
-    import pytest
-
-    if not hasattr(torch, "npu") or not torch.npu.is_available():
-        pytest.skip("Requires Triton Ascend")
+def test_verify_mixed_tree_on_npu(npu):
+    from vllm_ascend.attention.tree_attention.fa3_tree import build_tree_visibility_mask
     from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import _walk
-    from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import AscendSpecTreeInputs, AscendTreeState
 
     def device(values):
-        return torch.tensor(values, device="npu", dtype=torch.int32)
+        return torch.tensor(values, device=npu, dtype=torch.int32)
 
-    config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_seqs=3, max_num_batched_tokens=64),
-        model_config=SimpleNamespace(max_model_len=128, hf_text_config=SimpleNamespace(linear_conv_kernel_dim=4)),
-    )
-    tree = AscendTreeState(config, "npu", 5)
+    tree = AscendTreeState(tree_config(), npu, 5)
     tree.history[1] = device([0, 2, 4])
-    inputs = AscendSpecTreeInputs(device([[-1, 0, 0, 1, 2], [-1, 0, 1, 2, 3], [-1, 0, 1, 2, 3]]), SimpleNamespace())
-    batch = SimpleNamespace(
+    inputs = AscendSpecTreeInputs(device([[-1, 0, 0, 1, 2], [-1, 0, 1, 2, 3], [-1, 0, 1, 2, 3]]), NS())
+    batch = NS(
         num_reqs=3,
         num_reqs_after_padding=3,
         num_draft_tokens=4,
         idx_mapping=device([2, 0, 1]),
         query_start_loc_np=np.array([0, 34, 39, 40]),
         query_start_loc=device([0, 34, 39, 40]),
-        seq_lens=device([34, 8, 9]),
-        seq_lens_np=np.array([34, 8, 9]),
         positions=device([*range(34), 3, 4, 5, 6, 7, 8]),
         cu_num_logits=device([0, 1, 6, 7]),
     )
     inputs.apply(batch, False)
     tree.prepare_step(batch, np.array([-1, 4, 0]), None)
     assert batch.positions[34:].tolist() == [3, 4, 4, 5, 5, 8]
-    from vllm_ascend.attention.tree_attention.fa3_tree import build_tree_visibility_mask
-
-    common = SimpleNamespace(
-        num_input_tokens=40,
-        spec_tree_parents=batch.spec_tree_parents,
-        query_start_loc_cpu=torch.from_numpy(batch.query_start_loc_np),
-        seq_lens_cpu_upper_bound=torch.tensor([35, 8, 9]),
-        seq_lens=batch.seq_lens,
-    )
+    common = fa3_batch(batch.query_start_loc_np, [34, 8, 9], npu, batch.spec_tree_parents)
+    common.seq_lens_cpu_upper_bound[0] = 35
     mask = build_tree_visibility_mask(common)
     assert mask[33, :35].tolist() == [0] * 34 + [1]
     assert mask[38, :8].tolist() == [0, 0, 0, 0, 1, 0, 1, 0]
@@ -512,20 +436,16 @@ def test_verify_mixed_tree_on_npu():
     assert sampled[1].tolist() == [12, 14, 15, 0]
 
 
-def test_tree_budget_independent_of_prediction_rows_on_npu():
-    import pytest
-
-    if not hasattr(torch, "npu") or not torch.npu.is_available():
-        pytest.skip("Requires Triton Ascend")
+def test_tree_budget_independent_of_prediction_rows_on_npu(npu):
     from vllm_ascend.ops.triton.spec_decode.tree.mega_tree import build_tree_from_sorted_child_scores
 
     # All root children outrank any grandchild. Exercise both sides of depth 15.
-    ids = torch.arange(15 * 64, dtype=torch.int64, device="npu").view(1, 15, 64)
+    ids = torch.arange(15 * 64, dtype=torch.int64, device=npu).view(1, 15, 64)
     for budget in (7, 32):
-        slots = torch.arange(budget, device="npu").expand(1, 15, 64, budget).contiguous()
+        slots = torch.arange(budget, device=npu).expand(1, 15, 64, budget).contiguous()
         scores = -4.0 - slots.float() / 100
         tokens = ids.new_full((1, budget), -1)
-        parents = torch.full((1, budget + 1), -1, dtype=torch.int32, device="npu")
+        parents = torch.full((1, budget + 1), -1, dtype=torch.int32, device=npu)
         build_tree_from_sorted_child_scores(ids, scores, slots, tokens, parents)
         assert tokens.tolist() == [list(range(budget))]
         assert parents.tolist() == [[-1] + [0] * budget]
