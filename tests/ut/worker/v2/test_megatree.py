@@ -136,7 +136,7 @@ def test_tree_commit_shares_sampler_path_until_next_step():
 
     attention = Mock(spec=Attention)
     draft = Mock(spec=Attention)
-    attention.kv_cache = torch.zeros(3, 4, 8)
+    attention.kv_cache = (torch.zeros(3, 4, 8), torch.zeros(3, 4, 8))
 
     class Base:
         def initialize_kv_cache(self, kv_cache_config, block_tables):
@@ -156,9 +156,9 @@ def test_tree_commit_shares_sampler_path_until_next_step():
     (kv, kv_names), (mamba, mamba_names) = state._tree_commits
     assert kv_names == ["kv"] and mamba_names == ["gdn"]
     assert layer.tree_state is state.tree is kv.tree is mamba.tree
-    group = SimpleNamespace(layer_names=["kv", "draft"], kv_cache_spec=SimpleNamespace())
+    group = SimpleNamespace(layer_names=["kv", "draft"])
     state.initialize_kv_cache(SimpleNamespace(kv_cache_groups=[group]), None)
-    assert list(kv.layers) == [attention.kv_cache.data_ptr()]
+    assert list(kv.layers) == [cache.data_ptr() for cache in attention.kv_cache]
     batch = SimpleNamespace(
         num_reqs=1,
         is_dummy=False,
@@ -182,7 +182,7 @@ def test_tree_commit_shares_sampler_path_until_next_step():
 
         move.__getitem__.return_value.side_effect = check_before_mamba
         state.commit_tree_step(batch, torch.tensor([3]))
-        move.__getitem__.return_value.assert_called_once()
+        assert move.__getitem__.return_value.call_count == 2
     assert state.tree.path is batch.spec_tree_path
     assert state.tree.history.tolist() == [[0, 1, 2], [2, 4, 5]]
 
@@ -336,6 +336,49 @@ def test_tree_graph_stages_context_once_before_replay():
     spec._prepare_graph_forward(1, {})
     spec._update_draft_decode_metadata.assert_called_once_with({}, 1)
     spec._precompute_context_kv.assert_called_once()
+
+
+def test_tree_draft_fa3_tiling_preserves_active_prefix_and_query_width():
+    from unittest.mock import patch
+
+    import pytest
+
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        pytest.skip("Requires Ascend FA3")
+    from vllm_ascend.attention.tree_attention.fa3_tree import AscendTreeDraftFA3AttentionMetadataBuilder
+
+    builder = object.__new__(AscendTreeDraftFA3AttentionMetadataBuilder)
+    builder.use_graph_buffers = True
+    builder.max_num_reqs = 2
+    spec = (4, 1, 128, torch.bfloat16, 0.1, 0.0, None)
+    builder.scheduler_specs, builder.scheduler_buffers = {spec}, {}
+    builder.block_size = 128
+    offsets = torch.tensor([0, 8, 8])
+    common = SimpleNamespace(
+        num_reqs=2,
+        num_actual_tokens=16,
+        num_input_tokens=16,
+        max_query_len=8,
+        query_start_loc_cpu=offsets,
+        query_start_loc=offsets,
+        seq_lens=torch.tensor([24, 0]),
+        block_table_tensor=torch.zeros(2, 1),
+        slot_mapping=torch.arange(16),
+        causal=False,
+        pcp_partitioned=False,
+    )
+    with patch("vllm_ascend.attention.flash_attention_v3.get_scheduler_metadata") as tiling:
+        tiling.return_value = torch.zeros(8)
+        first = builder.build(0, common).scheduler_metadata[spec]
+        assert tiling.call_args.kwargs["batch_size"] == 1
+        assert tiling.call_args.kwargs["max_seqlen_q"] == 8
+        offsets[2] = 16
+        common.seq_lens[1] = 24
+        tiling.return_value = torch.ones(8)
+        second = builder.build(0, common).scheduler_metadata[spec]
+        assert tiling.call_args.kwargs["batch_size"] == 2
+        assert second.data_ptr() == first.data_ptr()
+        assert first.all()
 
 
 def test_tree_fa3_capture_reuses_mask_across_steps_on_npu():

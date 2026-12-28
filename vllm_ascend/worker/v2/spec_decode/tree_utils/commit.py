@@ -3,47 +3,8 @@
 
 import torch
 from vllm.triton_utils import tl, triton
-from vllm.v1.kv_cache_interface import MambaSpec
-
-from vllm_ascend.core.kv_cache_compat import CircularBufferSpec, get_group_layout
 
 from .tree import AscendTreeState
-
-
-def _group_is_linear_token_cache(group) -> bool:
-    """Only ordinary token caches participate in slot relocation."""
-    if any("state_cache" in name for name in group.layer_names):
-        return False
-    spec = get_group_layout(group)
-    if isinstance(spec, (CircularBufferSpec, MambaSpec)) or getattr(spec, "cache_role", None):
-        return False
-    inner = getattr(spec, "kv_cache_specs", None)
-    for item in inner.values() if inner else [spec]:
-        if isinstance(item, (CircularBufferSpec, MambaSpec)) or getattr(item, "cache_role", None):
-            return False
-        ratio = getattr(item, "tokens_per_state", 1)
-        if ratio is not None and ratio > 1:
-            return False
-    return True
-
-
-def iter_unique_kv_cache_tensors(kv_cache) -> list[torch.Tensor]:
-    """Yield slot-major K/V tensors from a layer ``kv_cache`` binding."""
-    if kv_cache is None:
-        return []
-    if isinstance(kv_cache, (tuple, list)):
-        out: list[torch.Tensor] = []
-        for item in kv_cache:
-            if isinstance(item, torch.Tensor) and item.ndim >= 2:
-                out.append(item)
-            elif isinstance(item, (tuple, list)):
-                out.extend(iter_unique_kv_cache_tensors(item))
-        return out
-    if isinstance(kv_cache, torch.Tensor) and kv_cache.ndim >= 2:
-        if kv_cache.shape[0] == 2 and kv_cache.ndim >= 3:
-            return [kv_cache[0], kv_cache[1]]
-        return [kv_cache]
-    return []
 
 
 @triton.jit
@@ -73,14 +34,15 @@ class AscendKeyValueCommit:
     def bind_kv_caches(self, kv_config, caches):
         self.layers.clear()
         for i, group in enumerate(kv_config.kv_cache_groups):
-            if _group_is_linear_token_cache(group):
-                for name in group.layer_names:
-                    if name not in caches:
-                        continue
-                    for cache in iter_unique_kv_cache_tensors(caches[name]):
-                        if not cache[0, 0].is_contiguous() or cache.stride(1) != cache[0, 0].numel():
-                            raise ValueError("MegaTree needs contiguous FA3 cache rows")
-                        self.layers[cache.data_ptr()] = (i, cache)
+            for name in group.layer_names:
+                if name not in caches:
+                    continue
+                # The mixin selected target attention layers. FA3 binds a K/V pair.
+                key, value = caches[name]
+                for cache in (key, value):
+                    if not cache[0, 0].is_contiguous() or cache.stride(1) != cache[0, 0].numel():
+                        raise ValueError("MegaTree needs contiguous FA3 cache rows")
+                    self.layers[cache.data_ptr()] = (i, cache)
 
     def commit(self, batch, num_sampled):
         path = self.tree.path
