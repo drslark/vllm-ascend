@@ -166,6 +166,7 @@ def test_tree_sampler_reuses_path_without_stale_nodes():
         sampling_states=SimpleNamespace(temperature=SimpleNamespace(np=np.array([0.0]))),
     )
     verify = TreeRejectionSampler(sampler, 8, 33, torch.device("cpu"))
+    assert verify.enable_adaptive_verification is False
     batch = SimpleNamespace(
         num_reqs=1,
         idx_mapping_np=np.array([0]),

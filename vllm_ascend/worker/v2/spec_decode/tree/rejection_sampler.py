@@ -50,6 +50,8 @@ if TYPE_CHECKING:
 class TreeRejectionSampler:
     """Verify a tree against target samples and record the accepted path."""
 
+    enable_adaptive_verification = False
+
     def __init__(self, sampler, max_num_reqs: int, tree_size: int, device: torch.device):
         self.sampler = sampler
         self.path = torch.empty((max_num_reqs, tree_size), dtype=torch.int32, device=device)
