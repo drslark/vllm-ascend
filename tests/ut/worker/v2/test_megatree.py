@@ -8,6 +8,27 @@ from vllm_ascend.worker.v2.spec_decode.tree_utils.commit import AscendMambaCommi
 from vllm_ascend.worker.v2.spec_decode.tree_utils.tree import packed_rows
 
 
+def test_qwen3_5_tree_model_state_selection(monkeypatch):
+    from vllm_ascend.worker.v2 import model_states
+    from vllm_ascend.worker.v2.model_states.mamba_hybrid import AscendMambaHybridModelState
+    from vllm_ascend.worker.v2.model_states.qwen3_5 import AscendQwen3_5ModelState
+    from vllm_ascend.worker.v2.spec_decode.tree_utils.verify_state import AscendTreeVerifyMixin
+
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(is_hybrid=True, architectures=["Qwen3_5ForConditionalGeneration"]),
+        additional_config={"tree_spec_config": {}},
+    )
+    monkeypatch.setattr(
+        model_states, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda cap: True)
+    )
+    monkeypatch.setattr(model_states, "_has_encoder_only_layers", lambda cfg: False)
+    model = torch.nn.Identity()
+    assert model_states._resolve_ascend_model_state_cls(config, model) is AscendQwen3_5ModelState
+    assert issubclass(AscendQwen3_5ModelState, AscendTreeVerifyMixin)
+    config.additional_config.clear()
+    assert model_states._resolve_ascend_model_state_cls(config, model) is AscendMambaHybridModelState
+
+
 def test_tree_budget_only_changes_target_width():
     from vllm_ascend.attention.tree_attention.common_tree import (
         enforce_tree_scheduler,

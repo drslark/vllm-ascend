@@ -4,5 +4,5 @@ from vllm_ascend.worker.v2.spec_decode.tree_utils.verify_state import AscendTree
 from .mamba_hybrid import AscendMambaHybridModelState
 
 
-class AscendTreeMambaHybridModelState(AscendTreeVerifyMixin, AscendMambaHybridModelState):
-    """Qwen hybrid verification shares one tree across attention groups."""
+class AscendQwen3_5ModelState(AscendTreeVerifyMixin, AscendMambaHybridModelState):
+    """Qwen3.5 hybrid verification shares one tree across attention groups."""
