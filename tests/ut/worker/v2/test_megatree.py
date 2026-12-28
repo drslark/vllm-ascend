@@ -82,7 +82,13 @@ def test_root_only_commit_ignores_previous_path():
     tree = SimpleNamespace(slot_mappings=None, initial=torch.arange(3), history=torch.tensor([[2, 4, 7], [1, 2, 6]]))
     state = SimpleNamespace(tree=tree)
     AscendTreeVerifyMixin.commit_tree_step(
-        state, torch.tensor([1]), torch.tensor([0, 1]), torch.tensor([[0, 2, 5]]), torch.tensor([1])
+        state,
+        SimpleNamespace(
+            idx_mapping=torch.tensor([1]),
+            query_start_loc=torch.tensor([0, 1]),
+            spec_tree_path=torch.tensor([[0, 2, 5]]),
+        ),
+        torch.tensor([1]),
     )
     assert tree.history.tolist() == [[2, 4, 7], [0, 1, 2]]
 
@@ -101,6 +107,36 @@ def test_draft_compaction_skips_siblings_and_preserves_long_prefill():
     assert hidden[:37, 0].tolist() == [*range(34), 34, 36, 39]
     assert torch.equal(aux, hidden + 100)
     assert batch.positions.tolist()[:37] == [*range(34), 10, 11, 12]
+
+
+def test_propose_compacts_before_dflash_and_publishes_new_parents():
+    from unittest.mock import patch
+
+    from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
+
+    from vllm_ascend.worker.v2.spec_decode.tree.speculator import AscendDFlash2TreeSpeculator
+
+    spec = object.__new__(AscendDFlash2TreeSpeculator)
+    spec.spec_tree_parents = torch.full((2, 4), -1, dtype=torch.int32)
+    spec._parents = torch.tensor([[-1, 0, 0, 2]], dtype=torch.int32)
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens=4,
+        query_start_loc=torch.tensor([0, 4]),
+        positions=torch.tensor([7, 8, 8, 9]),
+        idx_mapping=torch.tensor([1]),
+        spec_tree_path=torch.tensor([[0, 2, 3, -1]]),
+    )
+
+    def propose(batch, metadata, slots, hidden, aux, *args, **kwargs):
+        assert hidden[:3].tolist() == [0, 2, 3]
+        assert aux[0][:3].tolist() == [10, 12, 13]
+        assert batch.positions[:3].tolist() == [7, 8, 9]
+
+    with patch.object(DFlash2Speculator, "propose", side_effect=propose):
+        state = torch.zeros(1)
+        spec.propose(batch, {}, {}, torch.arange(4), [torch.arange(4) + 10], *([state] * 6), num_speculative_tokens=3)
+    assert spec.spec_tree_parents.tolist() == [[-1] * 4, [-1, 0, 0, 2]]
 
 
 def test_conv_history_fits_standard_dflash_state():
@@ -190,8 +226,14 @@ def test_verify_mixed_tree_on_npu():
     inputs.apply(batch, False)
     tree.prepare_step(batch, np.array([-1, 4, 0]), 40)
     assert batch.positions[34:].tolist() == [3, 4, 4, 5, 5, 8]
-    assert tree.active_mask[33, :35].tolist() == [0] * 34 + [1]
-    assert tree.active_mask[38, :8].tolist() == [0, 0, 0, 0, 1, 0, 1, 0]
+    from vllm_ascend.attention.tree_attention.fa3_tree import build_tree_visibility_mask
+
+    batch.seq_lens_cpu_upper_bound = torch.tensor([35, 8, 9])
+    batch.cu_num_logits_np = np.array([0, 1, 6, 7])
+    mask = build_tree_visibility_mask(batch, 40)
+    assert mask[33, :35].tolist() == [0] * 34 + [1]
+    assert mask[38, :8].tolist() == [0, 0, 0, 0, 1, 0, 1, 0]
+    assert mask[39, :10].tolist() == [0] * 9 + [1]
     assert tree.columns[1, 0].item() == 2
     assert tree.windows[4].tolist() == [-1, 0, 2, 4]
     sizes = device([0, 0, 0])

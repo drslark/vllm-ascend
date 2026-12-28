@@ -413,12 +413,11 @@ class NPUModelRunner(GPUModelRunner):
         # TODO(vllm-project/vllm#71940): Delete this load_model hook when the pinned runner
         # initializes SpecTreeInputs and selects a tree sampler compatible with Ascend.
         # Upstream also defines spec_tree_parents on non-tree speculators with value None.
-        if hasattr(self.speculator, "spec_tree_parents"):
+        if getattr(self.speculator, "spec_tree_parents", None) is not None:
             from vllm_ascend.worker.v2.spec_decode.tree.rejection_sampler import TreeRejectionSampler
 
             self.spec_tree = AscendSpecTreeInputs(self.speculator.spec_tree_parents, self.input_buffers)
-            self.model_state.spec_tree = self.spec_tree
-            self.speculator.model_state = self.model_state
+            self.model_state.draft_names = self.speculator.draft_attn_layer_names
             self.rejection_sampler = TreeRejectionSampler(
                 self.sampler, self.max_num_reqs, self.spec_tree.parents.shape[1], self.device
             )

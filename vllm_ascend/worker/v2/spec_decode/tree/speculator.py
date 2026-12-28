@@ -12,6 +12,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 from vllm_ascend.attention.tree_attention.common_tree import get_tree_spec_config
 from vllm_ascend.worker.v2.spec_decode.dflash.speculator import AscendDFlashSpeculator
 from vllm_ascend.worker.v2.spec_decode.tree.head import MegaTreeHead
+from vllm_ascend.worker.v2.spec_decode.tree_utils.commit import compact_draft_inputs
 
 
 class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
@@ -31,35 +32,54 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
         if budget != self.num_speculative_steps:
             self.draft_tokens = self.draft_tokens.new_zeros((self.max_num_reqs, budget))
 
-        self._draft_hidden_buf = torch.empty(
-            self.max_num_reqs * self.num_query_per_req,
-            self.hidden_size,
-            dtype=self.dtype,
-            device=device,
-        )
-        self._parents = torch.full(
-            (self.max_num_reqs, budget + 1), -1, dtype=torch.int32, device=device
-        )
-        self.spec_tree_parents = torch.arange(
-            -1, budget, dtype=torch.int32, device=device
-        ).repeat(self.max_num_reqs, 1)
+        self._parents = torch.full((self.max_num_reqs, budget + 1), -1, dtype=torch.int32, device=device)
+        self.spec_tree_parents = torch.arange(-1, budget, dtype=torch.int32, device=device).repeat(self.max_num_reqs, 1)
 
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
-        self.tree_head = MegaTreeHead(self.model)
+        self.tree_head = MegaTreeHead(self.model, self.candidate_size)
 
-    def set_attn(self, model_state, *args: Any, **kwargs: Any) -> None:
-        super().set_attn(model_state, *args, **kwargs)
-        self.model_state = model_state
-        if hasattr(model_state, "bind_tree_parents"):
-            model_state.bind_tree_parents(self.spec_tree_parents)
-
-    def propose(self, input_batch: InputBatch, *args: Any, **kwargs: Any) -> torch.Tensor:
-        tokens = super().propose(input_batch, *args, **kwargs)
-        # Keep this adapter positional-compatible with the pinned vLLM call.
-        dummy_run = bool(kwargs.get("dummy_run", args[11] if len(args) > 11 else False))
-        num_speculative_tokens = kwargs.get(
-            "num_speculative_tokens", args[15] if len(args) > 15 else None
+    def propose(
+        self,
+        input_batch: InputBatch,
+        attn_metadata: dict[str, Any],
+        slot_mappings: dict[str, torch.Tensor],
+        last_hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        last_sampled: torch.Tensor,
+        next_prefill_tokens: torch.Tensor,
+        temperature: torch.Tensor,
+        seeds: torch.Tensor,
+        dp_sync_state: Any = None,
+        dummy_run: bool = False,
+        skip_attn_for_dummy_run: bool = False,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None = None,
+        is_profile: bool = False,
+        num_speculative_tokens: int | None = None,
+    ) -> torch.Tensor:
+        # DFlash consumes a contiguous context prefix, even for a non-linear accepted path.
+        if input_batch.spec_tree_path is not None:
+            compact_draft_inputs(input_batch, last_hidden_states, aux_hidden_states)
+        tokens = super().propose(
+            input_batch,
+            attn_metadata,
+            slot_mappings,
+            last_hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            last_sampled,
+            next_prefill_tokens,
+            temperature,
+            seeds,
+            dp_sync_state=dp_sync_state,
+            dummy_run=dummy_run,
+            skip_attn_for_dummy_run=skip_attn_for_dummy_run,
+            mm_inputs=mm_inputs,
+            is_profile=is_profile,
+            num_speculative_tokens=num_speculative_tokens,
         )
         if not dummy_run and num_speculative_tokens != 0:
             self.spec_tree_parents[input_batch.idx_mapping] = self._parents[: input_batch.num_reqs]
@@ -85,9 +105,7 @@ class AscendDFlash2TreeSpeculator(DFlash2Speculator, AscendDFlashSpeculator):
             cudagraph_runtime_mode,
         )
         num_sample = num_reqs * self.num_speculative_steps
-        draft_hidden = hidden[self.sample_indices[:num_sample]].view(
-            num_reqs, self.num_speculative_steps, -1
-        )
+        draft_hidden = hidden[self.sample_indices[:num_sample]].view(num_reqs, self.num_speculative_steps, -1)
         query_ids = self.input_buffers.input_ids[: num_reqs * self.num_query_per_req]
         root_token_ids = query_ids.view(num_reqs, self.num_query_per_req)[:, 0]
         self.tree_head.draft(

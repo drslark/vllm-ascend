@@ -16,7 +16,7 @@ class AscendTreeVerifyMixin:
             self.vllm_config, self.num_accepted_tokens_gpu.device, self.vllm_config.num_speculative_tokens + 1
         )
         self.kv_commit = None
-        self.draft_names = set()
+        self.draft_names: set[str]
         self._tree_batch = None
         for layer in self.vllm_config.compilation_config.static_forward_context.values():
             if isinstance(layer, MambaBase):
@@ -39,9 +39,6 @@ class AscendTreeVerifyMixin:
                 self.kv_commit = AscendKeyValueCommit(self.vllm_config, kv_config, self.draft_names)
         self.tree.prepare_step(batch, counts, num_tokens)
         return torch.from_numpy(counts)
-
-    def bind_tree_parents(self, parents):
-        self.spec_tree_parents = parents
 
     def commit_tree_step(self, input_batch, num_sampled):
         idx_mapping = input_batch.idx_mapping

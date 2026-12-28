@@ -12,10 +12,10 @@ if TYPE_CHECKING:
 class MegaTreeHead:
     """Ascend counterpart of vLLM's ``TreeHead``."""
 
-    def __init__(self, model: "DFlash2Qwen3ForCausalLM") -> None:
+    def __init__(self, model: "DFlash2Qwen3ForCausalLM", candidate_size: int) -> None:
         selector = model.model.candidate_selector
         self.compute_candidates = model.compute_candidates
-        self.candidate_size = selector.top_k
+        self.candidate_size = candidate_size
         self.predecessor_codebook = selector.predecessor_codebook
         self.successor_codebook = selector.successor_codebook
         self.hidden_projection = selector.hidden_projection
@@ -64,7 +64,8 @@ class MegaTreeHead:
         # Ascend's unquantized GEMM expects a matrix during graph capture.
         projected = self.hidden_projection(projected_hidden.flatten(0, 1)).view(*projected_hidden.shape[:-1], -1)
         build_dflash2_tree(
-            candidate_ids.contiguous(), unary_logits.contiguous(),
+            candidate_ids.contiguous(),
+            unary_logits.contiguous(),
             projected.contiguous(),
             root_token_ids.contiguous(),
             self.predecessor_codebook,

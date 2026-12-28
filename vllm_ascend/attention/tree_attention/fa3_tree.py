@@ -34,21 +34,27 @@ def build_tree_visibility_mask(input_batch, num_tokens: int) -> torch.Tensor | N
     parents = getattr(input_batch, "spec_tree_parents", None)
     if parents is None or not input_batch.num_draft_tokens:
         return None
-    width = int(input_batch.seq_lens[: input_batch.num_reqs].max().item())
+    width = int(input_batch.seq_lens_cpu_upper_bound[: input_batch.num_reqs].max())
     mask = torch.ones((num_tokens, width), dtype=torch.int8, device=parents.device)
+    keys = torch.arange(width, device=parents.device)
     for req in range(input_batch.num_reqs):
-        start = int(input_batch.query_start_loc[req].item())
-        end = int(input_batch.query_start_loc[req + 1].item())
-        size = end - start
-        past = int(input_batch.seq_lens[req].item()) - size
-        for node in range(size):
-            limit = min(width, past + node + 1)
-            mask[start + node, :limit] = 0
-            parent = node
-            while parent > 0:
-                parent = int(parents[req, parent].item())
-                if 0 <= past + parent < width:
-                    mask[start + node, past + parent] = 0
+        start, end = input_batch.query_start_loc_np[req : req + 2]
+        size = int(end - start)
+        past = input_batch.seq_lens[req] - size
+        nodes = torch.arange(size, device=parents.device)
+        if input_batch.cu_num_logits_np[req + 1] - input_batch.cu_num_logits_np[req] <= 1:
+            mask[start:end] = keys > past + nodes[:, None]
+            continue
+
+        # Double the ancestor distance each round. The root is its own ancestor.
+        jump = parents[req, :size].long().clamp_min(0)
+        visible = nodes[:, None] == nodes
+        for _ in range((size - 1).bit_length()):
+            visible = visible | visible.index_select(0, jump)
+            jump = jump.index_select(0, jump)
+        rows = mask[start:end]
+        rows.copy_(keys >= past)
+        rows.scatter_(1, (past + nodes).expand(size, -1), (~visible).to(torch.int8))
     return mask
 
 

@@ -21,7 +21,9 @@ class TreeScheduler(Scheduler):
         self._spec_decode_step_blocks = sum(
             cdiv(step_tokens, block_size)
             for group, block_size in zip(
-                self.kv_cache_config.kv_cache_groups, self.kv_cache_manager.group_block_sizes, strict=True
+                self.kv_cache_config.kv_cache_groups,
+                self.kv_cache_manager.coordinator.group_block_sizes,
+                strict=True,
             )
             if not issubclass(group.manager_cls, MambaManager)
         )
