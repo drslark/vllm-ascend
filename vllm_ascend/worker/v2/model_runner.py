@@ -1409,6 +1409,13 @@ class NPUModelRunner(GPUModelRunner):
         return pad_size
 
     def sample(self, hidden_states, input_batch, grammar_output):
+        result = self._sample_impl(hidden_states, input_batch, grammar_output)
+        # TODO(vllm-project/vllm#71940): Remove this hook when sample_tokens commits the tree directly.
+        if self.spec_tree is not None:
+            self.speculator.commit_spec_tree(input_batch, result[1])
+        return result
+
+    def _sample_impl(self, hidden_states, input_batch, grammar_output):
         """Override GPUModelRunner.sample for lmhead TP: every rank must feed
         compute_logits the same row count — pad up to ``_lmhead_tp_max_num_logits()``
         and trim back; prompt_logprobs stays unsupported (same as V1)."""
@@ -1677,11 +1684,6 @@ class NPUModelRunner(GPUModelRunner):
         draft_tokens=None,
     ):
         """Update device state and refresh exact CPU counts when required."""
-        # Commit after async output staging and before the request counters advance.
-        # TODO(vllm-project/vllm#71940): Delete this hook when sample_tokens calls
-        # commit_spec_tree(input_batch, num_sampled) directly to avoid committing twice.
-        if self.spec_tree is not None and getattr(self.model_state, "_tree_batch", None) is not None:
-            self.speculator.commit_spec_tree(self.model_state._tree_batch, num_sampled)
         if (
             self.use_pp
             and not self.is_last_pp_rank

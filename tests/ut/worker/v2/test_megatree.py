@@ -76,6 +76,32 @@ def test_history_tracks_nodes_not_accepted_length():
     assert tree.history.tolist() == [[0, 1, 2], [1, 2, 6], [2, 4, 7]]
 
 
+def test_sample_commits_current_tree_batch_once():
+    from unittest.mock import Mock
+
+    from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+    batch = SimpleNamespace(spec_tree_path=None)
+    result = (object(), torch.tensor([2]), torch.tensor([1]))
+
+    def sample(hidden_states, input_batch, grammar_output):
+        input_batch.spec_tree_path = torch.tensor([[0, 2]])
+        return result
+
+    def commit(input_batch, num_sampled):
+        assert input_batch is batch
+        assert input_batch.spec_tree_path.tolist() == [[0, 2]]
+        assert num_sampled is result[1]
+
+    speculator = Mock()
+    speculator.commit_spec_tree.side_effect = commit
+    runner = SimpleNamespace(spec_tree=object(), speculator=speculator, _sample_impl=sample)
+    assert NPUModelRunner.sample(runner, None, batch, None) is result
+    runner.spec_tree = None
+    assert NPUModelRunner.sample(runner, None, batch, None) is result
+    speculator.commit_spec_tree.assert_called_once()
+
+
 def test_root_only_commit_ignores_previous_path():
     from vllm_ascend.worker.v2.spec_decode.tree_utils.verify_state import AscendTreeVerifyMixin
 
